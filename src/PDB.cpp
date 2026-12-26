@@ -1,10 +1,11 @@
 #include <MemPDB/MemPDB.hpp>
+#include "Bytes.hpp"
 #include "PDBParser.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cstring>
 #include <memory>
-#include <span>
+#include <utility>
 
 namespace MemPDB
 {
@@ -27,93 +28,102 @@ namespace MemPDB
     PDB::PDB(PDB&&) noexcept   = default;
     PDB& PDB::operator=(PDB&&) noexcept = default;
 
+    namespace
+    {
+        constexpr std::size_t kNotFound = static_cast<std::size_t>(-1);
+
+        // Index of the first of `count` name-sorted records called `name`: a binary
+        // search over the guide, then over the records of one step. Most comparisons
+        // are settled by the first 8 characters, as an integer.
+        template<typename NameAt>
+        std::size_t FindName(std::size_t count, const std::vector<uint64_t>& guide,
+                             std::string_view name, NameAt nameAt) noexcept
+        {
+            char head[8] = {}; // the caller's string has no padding to load from
+            if (name.size() >= 8) std::memcpy(head, name.data(), 8);
+            else                  std::copy(name.begin(), name.end(), head);
+            const uint64_t prefix = detail::NameChunk(head, 8);
+            auto isBelow = [&](uint64_t recordPrefix, std::size_t record)
+            {
+                return recordPrefix != prefix ? recordPrefix < prefix : nameAt(record) < name;
+            };
+
+            std::size_t lo = 0, hi = guide.size();
+            while (lo < hi)
+            {
+                const std::size_t mid = lo + (hi - lo) / 2;
+                if (isBelow(guide[mid], mid * detail::kGuideStep)) lo = mid + 1;
+                else                                               hi = mid;
+            }
+
+            // After the last guide entry that is below, up to the first that is not.
+            hi = std::min(count, lo * detail::kGuideStep);
+            lo = lo ? (lo - 1) * detail::kGuideStep + 1 : 0;
+            while (lo < hi)
+            {
+                const std::size_t      mid       = lo + (hi - lo) / 2;
+                const std::string_view candidate = nameAt(mid);
+                if (isBelow(detail::NameChunk(candidate.data(), candidate.size()), mid)) lo = mid + 1;
+                else                                                                     hi = mid;
+            }
+            return lo < count && nameAt(lo) == name ? lo : kNotFound;
+        }
+    }
+
     struct PDB::Impl
     {
-        std::vector<std::byte>                  data;
-        std::vector<std::vector<std::byte>>     streamStorage;
-        std::vector<char>                       stringArena;
-        std::vector<detail::FunctionRecord>     functions;
-        std::vector<Argument>                   arguments;
-        std::vector<detail::GlobalRecord>       globals;
-        std::array<uint32_t, kSymbolKindCount>  globalKindCounts{};
-        std::vector<detail::StructRecord>       structs;
-        std::vector<Field>                      fields;
-        ParseInfo                               parseInfo;
+        std::vector<std::byte> data; // only kept with ParseOptions::InternStrings off
+        detail::ParseResult    tables;
 
-        Function BuildFunction(uint32_t index) const
+        Function BuildFunction(std::size_t index) const noexcept
         {
-            const auto& rec = functions[index];
             Function fn{};
-            fn.Name          = rec.name;
-            fn.RVA           = rec.rva;
-            fn.Size          = rec.size;
-            fn.ArgumentCount = rec.argCount;
-            if (rec.argCount > 0)
+            fn.Name = tables.FunctionName(index);
+            fn.RVA  = tables.functions[index].rva;
+            if (!tables.functionSizes.empty()) fn.Size = tables.functionSizes[index];
+            if (!tables.firstArgument.empty())
             {
-                fn.Arguments = std::span<const Argument>(
-                    arguments.data() + rec.argOffset,
-                    rec.argCount);
+                const uint32_t first = tables.firstArgument[index];
+                fn.ArgumentCount = tables.firstArgument[index + 1] - first;
+                if (fn.ArgumentCount > 0)
+                    fn.Arguments = { tables.arguments.data() + first, fn.ArgumentCount };
             }
             return fn;
         }
 
-        uint32_t FindFunction(std::string_view name) const noexcept
+        std::size_t FindFunction(std::string_view name) const noexcept
         {
-            const auto lo = std::lower_bound(
-                functions.begin(), functions.end(), name,
-                [](const detail::FunctionRecord& f, std::string_view n)
-                { return f.name < n; });
-            if (lo == functions.end() || lo->name != name)
-                return static_cast<uint32_t>(-1);
-            return static_cast<uint32_t>(lo - functions.begin());
+            return FindName(tables.FunctionCount(), tables.functionGuide, name,
+                            [this](std::size_t i) { return tables.FunctionName(i); });
         }
 
-        Global BuildGlobal(uint32_t index) const
+        Global BuildGlobal(std::size_t index) const noexcept
         {
-            const auto& rec = globals[index];
-            Global g{};
-            g.Name = rec.name;
-            g.RVA  = rec.rva;
-            g.Kind = rec.kind;
-            return g;
+            return { tables.GlobalName(index), tables.globals[index].rva, tables.globalKinds[index] };
         }
 
-        uint32_t FindGlobal(std::string_view name) const noexcept
+        std::size_t FindGlobal(std::string_view name) const noexcept
         {
-            const auto lo = std::lower_bound(
-                globals.begin(), globals.end(), name,
-                [](const detail::GlobalRecord& g, std::string_view n)
-                { return g.name < n; });
-            if (lo == globals.end() || lo->name != name)
-                return static_cast<uint32_t>(-1);
-            return static_cast<uint32_t>(lo - globals.begin());
+            return FindName(tables.GlobalCount(), tables.globalGuide, name,
+                            [this](std::size_t i) { return tables.GlobalName(i); });
         }
 
-        Struct BuildStruct(uint32_t index) const
+        Struct BuildStruct(std::size_t index) const noexcept
         {
-            const auto& rec = structs[index];
+            const auto& rec = tables.structs[index];
             Struct s{};
-            s.Name       = rec.name;
+            s.Name       = tables.StructName(index);
             s.Size       = rec.size;
-            s.FieldCount = rec.fieldCount;
-            if (rec.fieldCount > 0)
-            {
-                s.Fields = std::span<const Field>(
-                    fields.data() + rec.fieldOffset,
-                    rec.fieldCount);
-            }
+            s.FieldCount = tables.structs[index + 1].firstField - rec.firstField;
+            if (s.FieldCount > 0)
+                s.Fields = { tables.fields.data() + rec.firstField, s.FieldCount };
             return s;
         }
 
-        uint32_t FindStruct(std::string_view name) const noexcept
+        std::size_t FindStruct(std::string_view name) const noexcept
         {
-            const auto lo = std::lower_bound(
-                structs.begin(), structs.end(), name,
-                [](const detail::StructRecord& s, std::string_view n)
-                { return s.name < n; });
-            if (lo == structs.end() || lo->name != name)
-                return static_cast<uint32_t>(-1);
-            return static_cast<uint32_t>(lo - structs.begin());
+            return FindName(tables.StructCount(), tables.structGuide, name,
+                            [this](std::size_t i) { return tables.StructName(i); });
         }
     };
 
@@ -153,28 +163,10 @@ namespace MemPDB
         auto impl = std::make_unique<Impl>();
         impl->data = std::move(data);
 
-        const std::span<const std::byte> view(impl->data.data(), impl->data.size());
-        auto parsed = detail::ParsePDB(view, options);
+        impl->tables = detail::ParsePDB(impl->data, options);
 
-        impl->streamStorage    = std::move(parsed.streamStorage);
-        impl->functions        = std::move(parsed.functions);
-        impl->arguments        = std::move(parsed.arguments);
-        impl->globals          = std::move(parsed.globals);
-        impl->globalKindCounts = parsed.globalKindCounts;
-        impl->structs          = std::move(parsed.structs);
-        impl->fields           = std::move(parsed.fields);
-        impl->stringArena      = std::move(parsed.stringArena);
-        impl->parseInfo        = parsed.timing;
-
-        if (parsed.internedStrings)
-        {
-            // Every string_view now points into stringArena; the raw PDB buffer
-            // and the fragmented stream copies are no longer referenced.
-            impl->data.clear();
-            impl->data.shrink_to_fit();
-            impl->streamStorage.clear();
-            impl->streamStorage.shrink_to_fit();
-        }
+        // The tables own their strings, so nothing refers to the raw PDB any more.
+        if (options.InternStrings) std::vector<std::byte>().swap(impl->data);
 
         PDB pdb;
         pdb.impl_ = std::move(impl);
@@ -185,8 +177,8 @@ namespace MemPDB
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        const uint32_t idx = impl_->FindFunction(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindFunction(name);
+        if (idx == kNotFound)
             throw Error("PDB: symbol not found: " + std::string(name));
         return impl_->BuildFunction(idx);
     }
@@ -194,32 +186,32 @@ namespace MemPDB
     std::optional<Function> PDB::TryResolveFunction(std::string_view name) const
     {
         if (!impl_) return std::nullopt;
-        const uint32_t idx = impl_->FindFunction(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindFunction(name);
+        if (idx == kNotFound)
             return std::nullopt;
         return impl_->BuildFunction(idx);
     }
 
     std::size_t PDB::FunctionCount() const noexcept
     {
-        return impl_ ? impl_->functions.size() : 0;
+        return impl_ ? impl_->tables.FunctionCount() : 0;
     }
 
     Function PDB::FunctionAt(std::size_t index) const
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        if (index >= impl_->functions.size())
+        if (index >= impl_->tables.FunctionCount())
             throw Error("PDB: function index out of range");
-        return impl_->BuildFunction(static_cast<uint32_t>(index));
+        return impl_->BuildFunction(index);
     }
 
     Global PDB::ResolveGlobal(std::string_view name) const
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        const uint32_t idx = impl_->FindGlobal(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindGlobal(name);
+        if (idx == kNotFound)
             throw Error("PDB: global not found: " + std::string(name));
         return impl_->BuildGlobal(idx);
     }
@@ -227,31 +219,31 @@ namespace MemPDB
     std::optional<Global> PDB::TryResolveGlobal(std::string_view name) const
     {
         if (!impl_) return std::nullopt;
-        const uint32_t idx = impl_->FindGlobal(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindGlobal(name);
+        if (idx == kNotFound)
             return std::nullopt;
         return impl_->BuildGlobal(idx);
     }
 
     std::size_t PDB::GlobalCount() const noexcept
     {
-        return impl_ ? impl_->globals.size() : 0;
+        return impl_ ? impl_->tables.GlobalCount() : 0;
     }
 
     Global PDB::GlobalAt(std::size_t index) const
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        if (index >= impl_->globals.size())
+        if (index >= impl_->tables.GlobalCount())
             throw Error("PDB: global index out of range");
-        return impl_->BuildGlobal(static_cast<uint32_t>(index));
+        return impl_->BuildGlobal(index);
     }
 
     std::size_t PDB::GlobalCountOfKind(SymbolKind kind) const noexcept
     {
         if (!impl_) return 0;
         const auto i = static_cast<unsigned>(kind);
-        return i < kSymbolKindCount ? impl_->globalKindCounts[i] : 0;
+        return i < kSymbolKindCount ? impl_->tables.globalKindCounts[i] : 0;
     }
 
     std::vector<Global> PDB::GlobalsOfKind(SymbolKind kind) const
@@ -259,9 +251,9 @@ namespace MemPDB
         std::vector<Global> out;
         if (!impl_) return out;
         out.reserve(GlobalCountOfKind(kind)); // exact size, single allocation
-        for (const auto& rec : impl_->globals)
-            if (rec.kind == kind)
-                out.push_back(Global{ rec.name, rec.rva, rec.kind });
+        const auto& kinds = impl_->tables.globalKinds;
+        for (std::size_t i = 0; i < kinds.size(); ++i)
+            if (kinds[i] == kind) out.push_back(impl_->BuildGlobal(i));
         return out; // already name-sorted: globals[] is, and we keep its order
     }
 
@@ -269,8 +261,8 @@ namespace MemPDB
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        const uint32_t idx = impl_->FindStruct(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindStruct(name);
+        if (idx == kNotFound)
             throw Error("PDB: struct not found: " + std::string(name));
         return impl_->BuildStruct(idx);
     }
@@ -278,24 +270,24 @@ namespace MemPDB
     std::optional<Struct> PDB::TryResolveStruct(std::string_view name) const
     {
         if (!impl_) return std::nullopt;
-        const uint32_t idx = impl_->FindStruct(name);
-        if (idx == static_cast<uint32_t>(-1))
+        const std::size_t idx = impl_->FindStruct(name);
+        if (idx == kNotFound)
             return std::nullopt;
         return impl_->BuildStruct(idx);
     }
 
     std::size_t PDB::StructCount() const noexcept
     {
-        return impl_ ? impl_->structs.size() : 0;
+        return impl_ ? impl_->tables.StructCount() : 0;
     }
 
     Struct PDB::StructAt(std::size_t index) const
     {
         if (!impl_)
             throw Error("PDB: not loaded (Shutdown was called)");
-        if (index >= impl_->structs.size())
+        if (index >= impl_->tables.StructCount())
             throw Error("PDB: struct index out of range");
-        return impl_->BuildStruct(static_cast<uint32_t>(index));
+        return impl_->BuildStruct(index);
     }
 
     bool PDB::IsLoaded() const noexcept
@@ -306,27 +298,27 @@ namespace MemPDB
     ParseInfo PDB::GetParseInfo() const noexcept
     {
         if (!impl_) return {};
-        return impl_->parseInfo;
+        return impl_->tables.timing;
     }
 
     MemStats PDB::MemoryUsage() const noexcept
     {
         if (!impl_) return {};
+        const detail::ParseResult& t = impl_->tables;
+        auto bytes = [](const auto& v) { return v.capacity() * sizeof(v[0]); };
         MemStats s{};
         s.rawPDB        = impl_->data.capacity();
-        s.functionCount = impl_->functions.size();
-        s.argumentCount = impl_->arguments.size();
-        s.globalCount   = impl_->globals.size();
-        s.structCount   = impl_->structs.size();
-        s.fieldCount    = impl_->fields.size();
-        s.functionTable = impl_->functions.capacity() * sizeof(detail::FunctionRecord);
-        s.argumentTable = impl_->arguments.capacity() * sizeof(Argument);
-        s.globalTable   = impl_->globals.capacity() * sizeof(detail::GlobalRecord);
-        s.structTable   = impl_->structs.capacity() * sizeof(detail::StructRecord);
-        s.fieldTable    = impl_->fields.capacity() * sizeof(Field);
-        s.stringArena   = impl_->stringArena.capacity();
-        for (const auto& ss : impl_->streamStorage)
-            s.streamStorage += ss.capacity();
+        s.functionCount = t.FunctionCount();
+        s.argumentCount = t.arguments.size();
+        s.globalCount   = t.GlobalCount();
+        s.structCount   = t.StructCount();
+        s.fieldCount    = t.fields.size();
+        s.functionTable = bytes(t.functions) + bytes(t.functionSizes) + bytes(t.functionGuide);
+        s.argumentTable = bytes(t.firstArgument) + bytes(t.arguments);
+        s.globalTable   = bytes(t.globals) + bytes(t.globalKinds) + bytes(t.globalGuide);
+        s.structTable   = bytes(t.structs) + bytes(t.structGuide);
+        s.fieldTable    = bytes(t.fields);
+        s.stringArena   = t.symbolNames.size + t.structNames.size + t.memberStrings.size;
         return s;
     }
 

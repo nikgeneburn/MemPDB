@@ -4,51 +4,82 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <memory>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace MemPDB::detail
 {
-    struct FunctionRecord
+    // Exactly sized character storage, left uninitialized.
+    struct NameArena
     {
-        std::string_view name;
-        uint32_t         rva;
-        uint32_t         size;
-        uint32_t         argOffset;
-        uint32_t         argCount;
+        std::unique_ptr<char[]> data;
+        std::size_t             size = 0;
+
+        NameArena() = default;
+        explicit NameArena(std::size_t bytes) : data(new char[bytes]), size(bytes) {}
     };
 
-    // Name-sorted record for a non-function public symbol (data global).
-    // `kind` is packed into the trailing padding, so the record stays 24 bytes.
-    struct GlobalRecord
+    // Function or global. Names are stored back to back in table order, so a
+    // record only says where its name starts: it ends where the next one begins.
+    // Every non-empty table therefore ends with a sentinel record.
+    struct SymbolRecord
     {
-        std::string_view   name;
-        uint32_t           rva;
-        MemPDB::SymbolKind kind;
+        uint32_t name; // offset into ParseResult::symbolNames
+        uint32_t rva;
     };
 
     struct StructRecord
     {
-        std::string_view name;
-        uint32_t         size;        // total size in bytes
-        uint32_t         fieldOffset; // index into ParseResult::fields
-        uint32_t         fieldCount;
+        uint32_t name;       // offset into ParseResult::structNames; shared by duplicates
+        uint32_t size;       // total size in bytes
+        uint32_t firstField; // its fields end where those of the next record begin
+        uint16_t nameLength; // a PDB record, and so any name in it, is below 64 KB
     };
+
+    // Lookups binary search a guide first: the leading 8 characters of every
+    // kGuideStep-th name, as an integer. It is small and contiguous, so finding the
+    // right few records does not touch the names themselves.
+    inline constexpr std::size_t kGuideStep = 16;
 
     struct ParseResult
     {
-        std::vector<FunctionRecord>            functions;
+        std::vector<SymbolRecord>              functions;     // by name, plus sentinel
+        std::vector<uint32_t>                  functionSizes; // empty if none is known
+        std::vector<uint32_t>                  firstArgument; // per function, plus sentinel; empty if no arguments
         std::vector<Argument>                  arguments;
-        std::vector<GlobalRecord>              globals;
-        std::array<uint32_t, kSymbolKindCount> globalKindCounts{}; // per-category tally
-        std::vector<StructRecord>              structs;
+        std::vector<SymbolRecord>              globals;       // by name, plus sentinel
+        std::vector<SymbolKind>                globalKinds;
+        std::array<uint32_t, kSymbolKindCount> globalKindCounts{};
+        std::vector<StructRecord>              structs;       // by name, plus sentinel
         std::vector<Field>                     fields;
-        std::vector<std::vector<std::byte>>    streamStorage;
-        std::vector<char>                      stringArena;     // populated iff interned
-        bool                                   internedStrings = false;
+        std::vector<uint64_t>                  functionGuide, globalGuide, structGuide;
+        NameArena                              symbolNames;   // functions, then globals; padded, see Bytes.hpp
+        NameArena                              structNames;   // padded as well
+        NameArena                              memberStrings; // argument, field and type names, each stored once
         MemPDB::ParseInfo                      timing;
+
+        std::size_t FunctionCount() const noexcept { return functions.empty() ? 0 : functions.size() - 1; }
+        std::size_t GlobalCount()   const noexcept { return globals.empty()   ? 0 : globals.size() - 1; }
+        std::size_t StructCount()   const noexcept { return structs.empty()   ? 0 : structs.size() - 1; }
+
+        std::string_view FunctionName(std::size_t i) const noexcept { return SymbolName(functions, i); }
+        std::string_view GlobalName(std::size_t i)   const noexcept { return SymbolName(globals, i); }
+        std::string_view StructName(std::size_t i)   const noexcept
+        {
+            return { structNames.data.get() + structs[i].name, structs[i].nameLength };
+        }
+
+    private:
+        std::string_view SymbolName(const std::vector<SymbolRecord>& table, std::size_t i) const noexcept
+        {
+            return { symbolNames.data.get() + table[i].name, table[i + 1].name - table[i].name };
+        }
     };
 
+    // The result owns all of its strings; rawPDB is not referenced afterwards.
     ParseResult ParsePDB(std::span<const std::byte> rawPDB,
                          const MemPDB::ParseOptions& options);
 }

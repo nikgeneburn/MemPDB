@@ -32,21 +32,21 @@ Measured with the bundled harness (`mempdb_tests`), best of 100 RDTSC runs after
 
 <table>
 <tr><th>Config</th><th>Windows (MSVC)</th><th>Linux (WSL / GCC)</th><th>Resident</th></tr>
-<tr><td>Functions + RVAs only</td><td><b>0.85 ms</b></td><td><b>0.25 ms</b></td><td>~240 KB</td></tr>
-<tr><td>Globals only</td><td>0.35 ms</td><td>0.09 ms</td><td>~125 KB</td></tr>
-<tr><td>Structs only</td><td>0.96 ms</td><td>0.60 ms</td><td>~430 KB</td></tr>
-<tr><td>Everything</td><td><b>1.91 ms</b></td><td><b>1.20 ms</b></td><td>~794 KB</td></tr>
-<tr><td>Everything, no interning</td><td>1.74 ms</td><td>1.12 ms</td><td>~3.1 MB</td></tr>
-<tr><td>Name lookup</td><td>~40 to 50 ns</td><td>~39 ns</td><td></td></tr>
+<tr><td>Functions + RVAs only</td><td><b>0.23 ms</b></td><td><b>0.09 ms</b></td><td>~137 KB</td></tr>
+<tr><td>Globals only</td><td>0.12 ms</td><td>0.05 ms</td><td>~99 KB</td></tr>
+<tr><td>Structs only</td><td>0.31 ms</td><td>0.16 ms</td><td>~337 KB</td></tr>
+<tr><td>Everything</td><td><b>0.66 ms</b></td><td><b>0.51 ms</b></td><td>~590 KB</td></tr>
+<tr><td>Everything, no interning</td><td>0.61 ms</td><td>0.53 ms</td><td>~2.1 MB</td></tr>
+<tr><td>Name lookup</td><td>~30 ns</td><td>~25 ns</td><td></td></tr>
 </table>
 
-* Asking for **function names only** is about 2 to 5x faster than parsing everything
-* **String interning** cuts steady state memory about **3.9x** (3.1 MB to 794 KB)
-* Accuracy suite: **71/71** checks on Windows (with fixture PDB); **39/39** public PDB checks on Linux
+* Asking for **function names only** is about 3 to 6x faster than parsing everything
+* **String interning** frees the raw PDB, which cuts steady state memory about **3.7x** (2.1 MB to 590 KB)
+* Accuracy suite: **73/73** checks with the fixture PDB; **40/40** with a public PDB alone
 
 Full matrix and methodology: [`benchmark.md`](benchmark.md).
 
-> Hardware: AMD Ryzen 7 7700X. Windows = MSVC Release + LTCG. Linux = WSL2 / GCC 15 with O2.
+> Hardware: AMD Ryzen 7 9800X3D. Windows = MSVC Release + LTCG. Linux = WSL2 / GCC 13 with O2.
 
 ## Optimize: parse only what you need
 

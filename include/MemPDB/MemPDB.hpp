@@ -70,9 +70,10 @@ namespace MemPDB
         // keep every kind. Build with KindBit(SymbolKind::...).
         uint32_t GlobalKindMask = kAllKinds;
         bool ResolveStructs   = true;  // decode struct/class/union layouts (implies TPI)
-        bool InternStrings    = true;  // copy referenced strings into a compact
-                                       // arena and free the raw PDB + stream
-                                       // buffers (large steady-state memory win)
+        bool InternStrings    = true;  // free the raw PDB buffer after parsing (large
+                                       // steady-state memory win). Results never
+                                       // point into it; turning this off only keeps
+                                       // the buffer allocated.
         bool Parallel         = true;  // parse module symbol streams across threads
 
         // ---- presets ----------------------------------------------------------
@@ -147,7 +148,7 @@ namespace MemPDB
         double msStructs       = 0.0; // struct/class/union layout decode
         double msIntern        = 0.0; // string interning + buffer release
         double msTotal         = 0.0; // wall time for full parse
-        std::size_t typeCount   = 0;  // types parsed from TPI
+        std::size_t typeCount   = 0;  // types parsed from TPI (0 if it was not needed)
         std::size_t symbolCount = 0;  // raw public symbols seen
         std::size_t moduleCount = 0;  // module streams processed
         std::size_t moduleBytes = 0;  // total bytes across module symbol streams
@@ -160,7 +161,7 @@ namespace MemPDB
     struct MemStats
     {
         std::size_t rawPDB        = 0; // raw PDB buffer (bytes)
-        std::size_t streamStorage = 0; // copied fragmented streams (bytes)
+        std::size_t streamStorage = 0; // always 0: streams are read in place, not copied
         std::size_t functionTable = 0; // function index array (bytes)
         std::size_t argumentTable = 0; // argument record array (bytes)
         std::size_t globalTable   = 0; // global-variable index array (bytes)

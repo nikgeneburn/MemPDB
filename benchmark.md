@@ -20,12 +20,12 @@ of that report, with the same row labels the harness prints.
 
 | | |
 |---|---|
-| CPU | AMD Ryzen 7 7700X (8 cores / 16 threads, max 4.5 GHz) |
-| TSC frequency (calibrated) | 4.500 GHz |
+| CPU | AMD Ryzen 7 9800X3D (8 cores / 16 threads) |
+| TSC frequency (calibrated) | 4.691 GHz |
 | `hardware_concurrency()` (as seen by process) | 16 |
-| RAM | 31.1 GB |
-| OS | Windows 10 Home, build 19045 |
-| Compiler | MSVC (Visual Studio 2022, cl 19.4x), C++20 |
+| RAM | 61.6 GB |
+| OS | Windows 10 Pro, build 19045 |
+| Compiler | MSVC (Visual Studio 2022, cl 19.44), C++20 |
 | Build flags | `/O2 /permissive-` + LTCG / whole-program optimization (IPO) |
 | CRT | static (`/MT`) |
 
@@ -37,7 +37,7 @@ Two PDBs are used so every code path is exercised:
 
 | PDB | Kind | On-disk size | What it carries |
 |---|---|---|---|
-| `ntdll.pdb` | **Public / stripped** (Microsoft symbol server) | 1,625,088 B (1,587 KB) | public symbols (functions + data globals, with names + RVAs) and the full TPI type stream (structs), but **no** private per-function detail - no argument names, no proc sizes |
+| `ntdll.pdb` | **Public / stripped** (Microsoft symbol server) | 1,625,088 B (1,587 KB) | public symbols (functions + data globals, with names + RVAs), the full TPI type stream (structs) and sizes for 1,047 functions, but **no** argument names or types |
 | `mempdb_fixture.pdb` | **Private / full debug** (`/Zi /Od /GR`) | ~6.0 MB | everything: proc records (sizes), argument lists (names + types), struct field layouts, and a polymorphic class so vtable/RTTI symbols are emitted |
 
 Most tables below use **ntdll** (the realistic large input). Because a stripped
@@ -57,14 +57,14 @@ there - so a separate **fixture matrix** (sec7) shows what arguments actually co
 
 | Metric | Value |
 |---|---|
-| Parse - function names + RVAs only | **0.85 ms**, 239.7 KB |
-| Parse - globals only | **0.35 ms**, 124.6 KB |
-| Parse - everything | **1.91 ms**, 794.1 KB |
-| Parse - everything, interning off | 1.74 ms, 3,116.6 KB |
-| Symbol lookup (binary search over 4,484 fns) | **~40-49 ns / call** |
-| Tiering speedup (everything -> fn-names) | **2.2x** |
-| Interning memory saving | **3.9x** (3,116.6 -> 794.1 KB) |
-| Accuracy | **71 / 71 checks pass** |
+| Parse - function names + RVAs only | **0.23 ms**, 136.8 KB |
+| Parse - globals only | **0.12 ms**, 98.8 KB |
+| Parse - everything | **0.66 ms**, 590.0 KB |
+| Parse - everything, interning off | 0.61 ms, 2,177.0 KB |
+| Symbol lookup (binary search over 4,484 fns) | **~30 ns / call** |
+| Tiering speedup (everything -> fn-names) | **2.9x** |
+| Interning memory saving | **3.7x** (2,177.0 -> 590.0 KB) |
+| Accuracy | **73 / 73 checks pass** |
 
 ---
 
@@ -80,43 +80,43 @@ layouts.
 
 | config | Fn | Sz | Ar | Gl | St | best ms | median ms | total KB |
 |---|:--:|:--:|:--:|:--:|:--:|---:|---:|---:|
-| fn-names      | * | | | | | 0.85 | 1.03 | 239.7 |
-| fn+sizes      | * | * | | | | 1.18 | 1.38 | 239.7 |
-| fn+args       | * | | * | | | 1.29 | 1.57 | 239.7 |
-| fn+sizes+args | * | * | * | | | 0.93 | 1.42 | 239.7 |
-| globals       | | | | * | | **0.35** | 0.46 | 124.6 |
-| structs       | | | | | * | 0.96 | 1.47 | 429.8 |
-| fn+globals    | * | | | * | | 0.65 | 0.75 | 364.2 |
-| everything    | * | * | * | * | * | 1.91 | 2.34 | 794.1 |
+| fn-names      | * | | | | | 0.23 | 0.27 | 136.8 |
+| fn+sizes      | * | * | | | | 0.35 | 0.49 | 154.3 |
+| fn+args       | * | | * | | | 0.33 | 0.40 | 136.8 |
+| fn+sizes+args | * | * | * | | | 0.27 | 0.36 | 154.3 |
+| globals       | | | | * | | **0.12** | 0.13 | 98.8 |
+| structs       | | | | | * | 0.31 | 0.38 | 336.9 |
+| fn+globals    | * | | | * | | 0.22 | 0.24 | 235.6 |
+| everything    | * | * | * | * | * | 0.66 | 0.87 | 590.0 |
 
-*(memory totals are identical for the four `fn*` rows because ntdll has no
-private argument data - the arg table is empty here; see the fixture matrix in
-sec7 for the real argument cost.)*
+*(`fn+args` takes no more memory than `fn-names` because ntdll has no private
+argument data - the arg table is empty here; see the fixture matrix in sec7 for
+the real argument cost.)*
 
 **What the numbers say:**
 
-- **The cheapest useful result is `globals` (0.35 ms / 124.6 KB)** - it scans the
+- **The cheapest useful result is `globals` (0.12 ms / 98.8 KB)** - it scans the
   public symbol stream, keeps only data symbols, and skips the function sort
   entirely.
-- **`fn-names` (0.85 ms)** is the cheapest function result; adding the global
-  table on top (`fn+globals`, 0.65 ms) reuses the same symbol scan, so it is no
+- **`fn-names` (0.23 ms)** is the cheapest function result; adding the global
+  table on top (`fn+globals`, 0.22 ms) reuses the same symbol scan, so it is no
   more expensive than functions alone.
-- **Anything that needs module streams costs ~0.9-1.3 ms regardless of which
-  detail you pull.** `fn+sizes`, `fn+args`, and `fn+sizes+args` all land in the
-  same band because the dominant cost is *walking* the per-module symbol streams,
-  not the specific field you fill from them. If you need either sizes or args,
-  you may as well take both. (The exact ordering inside this band is within the
-  measurement noise - see the note below.)
-- **`structs` (0.96 ms)** is independent of the symbol path - it reads only the
+- **Anything that needs module streams costs ~0.3 ms regardless of which detail
+  you pull.** `fn+sizes`, `fn+args`, and `fn+sizes+args` all land in the same
+  band because the extra cost is matching the procs in the per-module symbol
+  streams to functions, not the specific field you fill from them. If you need
+  either sizes or args, you may as well take both. (The exact ordering inside
+  this band is within the measurement noise - see the note below.)
+- **`structs` (0.31 ms)** is independent of the symbol path - it reads only the
   TPI type stream.
-- **`everything` (1.91 ms)** ~ the symbol path + module walk + struct decode,
+- **`everything` (0.66 ms)** ~ the symbol path + module walk + struct decode,
   i.e. the sum of the parts.
 
-> Measurement noise: the module-stream phase is page-fault / scheduler sensitive,
-> so absolute milliseconds wobble run to run and the within-band ordering of the
-> `fn+*` rows is not stable (one run even put `fn+sizes+args` *below* `fn+args`).
-> Best-of-100 is the headline figure; medians run noticeably higher
-> (`everything` median 2.34 ms vs best 1.91). See sec10 for run-to-run spread.
+> Measurement noise: at a few hundred microseconds per parse, page faults and the
+> scheduler make absolute times wobble run to run, and the within-band ordering
+> of the `fn+*` rows is not stable (this run put `fn+sizes+args` *below*
+> `fn+args`). Best-of-100 is the headline figure; medians run noticeably higher
+> (`everything` median 0.87 ms vs best 0.66). See sec10 for run-to-run spread.
 
 ---
 
@@ -127,85 +127,85 @@ phases in execution order.
 
 | config | best | MSF | TPI | PubSym | Sort | Mods | Struct | Intern |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| fn-names      | 0.853 | 0.133 | 0.000 | 0.271 | 0.352 | 0.000 | 0.000 | 0.069 |
-| fn+sizes      | 1.179 | 0.137 | 0.000 | 0.274 | 0.340 | 0.307 | 0.000 | 0.085 |
-| fn+args       | 1.289 | 0.122 | 0.155 | 0.240 | 0.339 | 0.325 | 0.000 | 0.070 |
-| fn+sizes+args | 0.926 | 0.032 | 0.050 | 0.140 | 0.288 | 0.324 | 0.000 | 0.027 |
-| globals       | 0.350 | 0.028 | 0.000 | 0.136 | 0.143 | 0.000 | 0.000 | 0.015 |
-| structs       | 0.957 | 0.031 | 0.038 | 0.000 | 0.000 | 0.000 | 0.611 | 0.217 |
-| fn+globals    | 0.652 | 0.027 | 0.000 | 0.137 | 0.423 | 0.000 | 0.000 | 0.038 |
-| everything    | 1.909 | 0.043 | 0.055 | 0.156 | 0.426 | 0.305 | 0.580 | 0.255 |
-| full-serial   | 1.941 | 0.032 | 0.047 | 0.142 | 0.427 | 0.326 | 0.579 | 0.268 |
-| full-noIntern | 1.737 | 0.034 | 0.047 | 0.146 | 0.432 | 0.311 | 0.576 | 0.166 |
+| fn-names      | 0.225 | 0.002 | 0.000 | 0.051 | 0.066 | 0.000 | 0.000 | 0.037 |
+| fn+sizes      | 0.350 | 0.002 | 0.000 | 0.060 | 0.073 | 0.084 | 0.000 | 0.075 |
+| fn+args       | 0.332 | 0.002 | 0.000 | 0.054 | 0.074 | 0.077 | 0.000 | 0.049 |
+| fn+sizes+args | 0.270 | 0.002 | 0.000 | 0.037 | 0.056 | 0.062 | 0.000 | 0.049 |
+| globals       | 0.123 | 0.002 | 0.000 | 0.022 | 0.025 | 0.000 | 0.000 | 0.012 |
+| structs       | 0.306 | 0.002 | 0.026 | 0.000 | 0.000 | 0.000 | 0.156 | 0.059 |
+| fn+globals    | 0.218 | 0.002 | 0.000 | 0.042 | 0.077 | 0.000 | 0.000 | 0.036 |
+| everything    | 0.659 | 0.002 | 0.032 | 0.047 | 0.108 | 0.077 | 0.183 | 0.146 |
+| full-serial   | 0.662 | 0.002 | 0.033 | 0.047 | 0.110 | 0.076 | 0.184 | 0.145 |
+| full-noIntern | 0.610 | 0.002 | 0.032 | 0.048 | 0.115 | 0.077 | 0.186 | 0.150 |
 
 | Phase | Work | Gated by |
 |---|---|---|
 | **MSF** | Parse MSF container, stream directory, DBI/section headers. | always |
-| **TPI** | Load type-info (+ IPI) stream. | args or structs |
-| **PubSym** | Scan public symbols -> split functions/globals on `fFunction`, classify each global by SymbolKind, resolve RVAs. | functions or globals |
-| **Sort** | Name-sort function + global tables (8-byte prefix-key sort). | functions or globals |
-| **Mods** | Walk per-module symbol streams for proc sizes + argument names. | sizes or args |
-| **Struct** | Decode `LF_STRUCTURE/CLASS/UNION` -> field-list member layouts. | structs |
-| **Intern** | Copy referenced strings into one arena; free raw buffers. | always (cheap) |
+| **TPI** | Index the type-info (+ IPI) records, pick out struct definitions. | structs, or args if a proc has a type |
+| **PubSym** | Scan public symbols -> split functions/globals on `fFunction`, filter globals by SymbolKind, resolve RVAs. | functions or globals |
+| **Sort** | Name-sort function + global tables (radix sort, 8 name bytes at a time). | functions or globals |
+| **Mods** | Match the procs in the per-module symbol streams to functions, for sizes + argument names. | sizes or args |
+| **Struct** | Decode `LF_STRUCTURE/CLASS/UNION` -> field-list member layouts; name-sort them. | structs |
+| **Intern** | Copy names into exactly sized arenas and build the final tables. | always |
 
 Observations:
 - **Skipped phases are exactly 0.000 ms** - disabling a tier removes its work,
   visible in every row above (e.g. `globals` has TPI/Mods/Struct at 0).
-- **Struct decode (~0.58-0.61 ms)** is the single largest phase in a full parse -
+- **Struct decode (~0.16-0.18 ms)** is the single largest phase in a full parse -
   597 field lists, 6,135 members.
-- **Sort (~0.34-0.46 ms)** orders the function + global tables; the prefix-key
-  makes most comparisons a single integer compare.
+- **Streams are read in place.** Only a record that crosses between two
+  non-adjacent parts of the file is copied, so MSF and TPI cost next to nothing.
+- **Releasing the raw PDB** is not part of any phase; it is most of the difference
+  between the sum of the phases and the total.
 - **Symbol categorization is free** - it rides inside the existing PubSym scan as
   a few byte-compares on the name already in hand.
-- **MSF varies (0.027-0.150 ms)** from first-touch page faults; negligible in
-  absolute terms.
 
 ---
 
 ## 6. Memory - full per-table breakdown (ntdll)
 
 Live heap owned by the `PDB` instance, in **KB**, from `PDB::MemoryUsage()`.
-`rawPDB`/`streams` are the source buffers (freed by interning); the rest are
-output tables; `arena` is interned strings.
+`rawPDB` is the source buffer (freed by interning) and `streams` is always 0, as
+streams are not copied; the rest are output tables; `arena` is interned strings.
 
 | config | rawPDB | streams | fnTable | argTable | glbTable | structTbl | fieldTbl | arena | **TOTAL** |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| fn-names      | 0.0 | 0.0 | 140.1 | 0.0 | 0.0 | 0.0 | 0.0 | 99.5 | **239.7** |
-| fn+sizes      | 0.0 | 0.0 | 140.1 | 0.0 | 0.0 | 0.0 | 0.0 | 99.5 | **239.7** |
-| fn+args       | 0.0 | 0.0 | 140.1 | 0.0 | 0.0 | 0.0 | 0.0 | 99.5 | **239.7** |
-| fn+sizes+args | 0.0 | 0.0 | 140.1 | 0.0 | 0.0 | 0.0 | 0.0 | 99.5 | **239.7** |
-| globals       | 0.0 | 0.0 | 0.0 | 0.0 | 42.7 | 0.0 | 0.0 | 81.9 | **124.6** |
-| structs       | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 18.7 | 239.6 | 171.5 | **429.8** |
-| fn+globals    | 0.0 | 0.0 | 140.1 | 0.0 | 42.7 | 0.0 | 0.0 | 181.4 | **364.2** |
-| everything    | 0.0 | 0.0 | 140.1 | 0.0 | 42.7 | 18.7 | 239.6 | 352.9 | **794.1** |
-| everything, no interning | 1587.0 | 1007.2 | 140.1 | 0.0 | 42.7 | 18.7 | 239.6 | 81.3 | **3116.6** |
+| fn-names      | 0.0 | 0.0 | 37.2 | 0.0 | 0.0 | 0.0 | 0.0 | 99.6 | **136.8** |
+| fn+sizes      | 0.0 | 0.0 | 54.8 | 0.0 | 0.0 | 0.0 | 0.0 | 99.6 | **154.3** |
+| fn+args       | 0.0 | 0.0 | 37.2 | 0.0 | 0.0 | 0.0 | 0.0 | 99.6 | **136.8** |
+| fn+sizes+args | 0.0 | 0.0 | 54.8 | 0.0 | 0.0 | 0.0 | 0.0 | 99.6 | **154.3** |
+| globals       | 0.0 | 0.0 | 0.0 | 0.0 | 16.9 | 0.0 | 0.0 | 81.9 | **98.8** |
+| structs       | 0.0 | 0.0 | 0.0 | 0.0 | 0.0 | 9.6 | 239.6 | 87.6 | **336.9** |
+| fn+globals    | 0.0 | 0.0 | 37.2 | 0.0 | 16.9 | 0.0 | 0.0 | 181.4 | **235.6** |
+| everything    | 0.0 | 0.0 | 54.8 | 0.0 | 16.9 | 9.6 | 239.6 | 269.1 | **590.0** |
+| everything, no interning | 1587.0 | 0.0 | 54.8 | 0.0 | 16.9 | 9.6 | 239.6 | 269.1 | **2177.0** |
 
 Key facts:
-- **Interning frees the raw input.** With interning on, `rawPDB` + `streams` ->
-  0; the parser keeps only compact tables + the name arena. That is the 3.9x
-  reduction (3,116.6 -> 794.1 KB, saving 2,322.6 KB).
+- **Interning frees the raw input.** Names are copied into compact arenas either
+  way, so with interning on nothing else has to stay. That is the 3.7x reduction
+  (2,177.0 -> 590.0 KB, saving 1,587.0 KB).
 - **You pay only for what you ask for.** `fn-names` has 0 bytes of
   global/struct/field memory; `globals` has 0 bytes of function table; `structs`
   has 0 bytes of function/global table.
-- **`sizes` and `args` add no table on ntdll** - sizes fill existing function
-  records in place, and the public PDB has no arg data (see sec7 for the cost when
-  args *are* present).
-- **Smallest table preset is `globals` at 124.6 KB; `fn-names` is 239.7 KB.**
+- **`sizes` adds 4 bytes per function, `args` adds nothing on ntdll** - the public
+  PDB has no arg data (see sec7 for the cost when args *are* present). A PDB
+  without any proc sizes does not pay for the size table either.
+- **Smallest table preset is `globals` at 98.8 KB; `fn-names` is 136.8 KB.**
 
 **Per-record footprint** - internal stored-record size (what each table row
-costs in the heap), derived from the table above:
+costs in the heap), including half a byte per record of lookup index:
 
 | Table | Bytes / record |
 |---|---|
-| Function record | 32 B (140.1 KB / 4,484) |
-| Global record | 24 B (42.7 KB / 1,822) - SymbolKind tag packed into existing padding |
-| Struct record | 32 B (18.7 KB / 597) |
-| Field record | 40 B (239.6 KB / 6,135) |
+| Function record | 8.5 B, + 4 B with sizes, + 4 B with arguments |
+| Global record | 9.5 B |
+| Struct record | 16.5 B |
+| Field / argument record | 40 B |
 
-*(The public API value types are slightly larger - `sizeof` reports
-Function=48, Argument=40, Global=24, Struct=40, Field=40 bytes - because they
-carry convenience members like the `std::span` of arguments/fields. They are
-returned by value on lookup and are not what the resident tables store.)*
+*(`sizeof` reports Function=48, Argument=40, Global=24, Struct=40, Field=40 bytes
+for the public API value types. Functions, globals and structs are assembled on
+lookup and returned by value; arguments and fields are handed out as a
+`std::span`, so they are stored exactly as they are.)*
 
 **Records produced per config** (proof that disabling a tier produces zero of
 its records, on ntdll):
@@ -234,21 +234,20 @@ config rows, measured on the fixture:
 
 | config | best ms | fnTbl KB | argTbl KB | structTbl KB | fieldTbl KB | total KB |
 |---|---:|---:|---:|---:|---:|---:|
-| fn-names      | 0.562 | 81.8 | 0.0 | 0.0 | 0.0 | 317.6 |
-| fn+sizes      | 1.639 | 81.8 | 0.0 | 0.0 | 0.0 | 317.6 |
-| fn+args       | 2.228 | 81.8 | 48.9 | 0.0 | 0.0 | 388.8 |
-| fn+sizes+args | 2.224 | 81.8 | 48.9 | 0.0 | 0.0 | 388.8 |
-| structs       | 0.747 | 0.0 | 0.0 | 18.8 | 87.5 | 182.4 |
-| everything    | 3.026 | 81.8 | 48.9 | 18.8 | 87.5 | 645.6 |
+| fn-names      | 0.327 | 21.7 | 0.0 | 0.0 | 0.0 | 257.6 |
+| fn+sizes      | 0.684 | 31.9 | 0.0 | 0.0 | 0.0 | 267.8 |
+| fn+args       | 0.821 | 21.7 | 59.1 | 0.0 | 0.0 | 321.4 |
+| fn+sizes+args | 0.802 | 31.9 | 59.1 | 0.0 | 0.0 | 331.7 |
+| structs       | 0.303 | 0.0 | 0.0 | 9.7 | 87.5 | 147.1 |
+| everything    | 0.957 | 31.9 | 59.1 | 9.7 | 87.5 | 534.9 |
 
 What this shows that ntdll can't:
-- **Arguments cost 48.9 KB of arg table** here (`fn+args` - `fn-names` = +71.2 KB
-  total: 48.9 KB is the arg-record table, the rest is the extra interned
-  argument-name and type-name strings).
-- **`fn+sizes` adds zero memory** - sizes are written into the existing function
-  records, never a new table (317.6 KB, identical to `fn-names`). The only cost
-  of sizes is the module-stream walk, which shows up as the jump from 0.56 ms to
-  1.64 ms.
+- **Arguments cost 59.1 KB of arg table** here (`fn+args` - `fn-names` = +63.8 KB
+  total: 59.1 KB is the argument records and where each function's begin, the
+  rest is the argument-name and type-name strings, most of which repeat and are
+  stored once).
+- **`fn+sizes` adds 4 bytes per function** (+10.2 KB). The larger cost of sizes is
+  the module-stream walk, which shows up as the jump from 0.33 ms to 0.68 ms.
 - **`structs` here has fnTbl=0** (function table correctly skipped), with the
   struct/field tables populated - confirming per-tier isolation on a PDB that has
   full type info.
@@ -263,23 +262,24 @@ What this shows that ntdll can't:
 
 | Metric | Value |
 |---|---|
-| Tiering speedup (everything -> fn-names) | **2.24x** |
-| Parallel module parse (this input) | 1.02x - *intentionally serial here* |
+| Tiering speedup (everything -> fn-names) | **2.9x** |
+| Parallel module parse (this input) | 1.00x - *intentionally serial here* |
 | Module-stream volume (ntdll) | 0.1 MB |
-| Lookup latency | ~40-49 ns / call (500,000 calls over 4,484 fns) |
-| Per-function parse cost - fn-names | ~ 0.19 us / function |
-| Per-symbol parse cost - everything | ~ 0.30 us / (function + global) |
+| Lookup latency | ~30 ns / call (500,000 calls over 4,484 fns) |
+| Per-function parse cost - fn-names | ~ 0.05 us / function |
+| Per-symbol parse cost - everything | ~ 0.10 us / (function + global) |
 
 **On parallelism:** module-stream parsing is multi-threaded, but thread spawn
 (~0.5 ms on Windows) only pays off above ~6 MB of symbol data. ntdll's module
-streams are 0.1 MB, so the library runs them serially - the measurement confirms
-threading would be break-even here (serial 1.94 ms vs parallel-eligible 1.91 ms,
-1.02x). The threshold makes the parallel path a win only on large private PDBs.
+streams are 0.1 MB, so the library runs them serially (0.66 ms with and without
+`Parallel`). The threshold makes the parallel path a win only on large PDBs.
 
-**On lookup:** ~40-49 ns/call over a 4,484-entry table is ~ log2(4484) ~ 12.1
-comparisons (a few ns each) - the prefix-key layout keeps most comparisons to a
-single integer compare. (The figure jitters run-to-run; three measured runs gave
-39.6 / 41.4 / 49.1 ns.)
+**On lookup:** ~30 ns/call over a 4,484-entry table is ~ log2(4484) ~ 12.1
+comparisons (a few ns each). The first 8 search a small index with the leading 8
+characters of every 16th name, as integers; only the last 4 visit the records in
+between. (The figure jitters run-to-run; three measured runs gave
+29.8 / 29.9 / 32.3 ns. It is for looking up one name over and over; names in
+random order take ~100 ns, most of it cache misses.)
 
 ---
 
@@ -318,18 +318,19 @@ Three consecutive full suite runs (best-time, ms):
 
 | config | run 1 | run 2 | run 3 |
 |---|---:|---:|---:|
-| fn-names   | 0.841 | 0.853 | 0.839 |
-| globals    | 0.336 | 0.350 | 0.330 |
-| everything | 1.946 | 1.909 | 1.933 |
-| lookup (ns)| 39.6 | 49.1 | 41.4 |
+| fn-names   | 0.246 | 0.225 | 0.210 |
+| globals    | 0.125 | 0.123 | 0.117 |
+| everything | 0.681 | 0.659 | 0.651 |
+| lookup (ns)| 29.8 | 29.9 | 32.3 |
 
-Best-times are stable to within ~2%; medians are noisier (the `everything`
-median ranged 2.27-3.04 ms, dominated by the module-stream phase), which is why
-best-of-100 is the headline figure.
+Best-times are stable to within ~5%, except for `fn-names` (~15%), which runs
+first and so also pays for the CPU speeding up. Run 2 is the one used throughout
+this document. Medians are noisier, which is why best-of-100 is the headline
+figure.
 
 ---
 
-## 11. Accuracy - 71 / 71 checks pass
+## 11. Accuracy - 73 / 73 checks pass
 
 **Differential consistency (public PDB)** - names-only, sizes, no-intern, and
 serial all produce identical name->RVA mappings; sizes match across tiers
@@ -347,6 +348,9 @@ the requested kind).
 
 **Table invariants** - function and struct tables name-sorted, no RVA is 0,
 every `Arguments`/`Fields` span length equals its declared count.
+
+**Fragmented files** - both PDBs, rewritten so that no stream has two adjacent
+blocks left, parse to exactly the same result as the originals.
 
 **Ground truth (private fixture):**
 

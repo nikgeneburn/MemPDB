@@ -27,6 +27,8 @@
 // =============================================================================
 #include <MemPDB/MemPDB.hpp>
 
+#include <charconv>
+#include <concepts>
 #include <cstdint>
 #include <cstdio>
 #include <ctime>
@@ -42,18 +44,66 @@ namespace fs = std::filesystem;
 // ---- small helpers ----------------------------------------------------------
 static std::string HexU(uint64_t v)
 {
-    char b[32];
-    std::snprintf(b, sizeof(b), "0x%llX", static_cast<unsigned long long>(v));
-    return b;
+    char b[18];
+    char* p = b + sizeof(b);
+    do *--p = "0123456789ABCDEF"[v & 0xF];
+    while (v >>= 4);
+    *--p = 'x';
+    *--p = '0';
+    return std::string(p, b + sizeof(b));
 }
 
+// Buffered output for the tables. They are made of millions of small pieces, and
+// formatting those with iostreams takes many times longer than parsing the PDB.
+class TableFile
+{
+public:
+    explicit TableFile(const fs::path& path) : file_(path, std::ios::binary) {}
+    ~TableFile() { Flush(); }
+    TableFile(const TableFile&)            = delete;
+    TableFile& operator=(const TableFile&) = delete;
+
+    TableFile& operator<<(std::string_view s)
+    {
+        if (buffer_.size() + s.size() > kCapacity) Flush();
+        buffer_.append(s);
+        return *this;
+    }
+    TableFile& operator<<(char c) { return *this << std::string_view(&c, 1); }
+    template<std::integral T>
+    TableFile& operator<<(T value)
+    {
+        char digits[24];
+        const auto end = std::to_chars(digits, digits + sizeof(digits), value).ptr;
+        return *this << std::string_view(digits, static_cast<std::size_t>(end - digits));
+    }
+
+private:
+    static constexpr std::size_t kCapacity = 256 * 1024;
+
+    void Flush()
+    {
+        file_.write(buffer_.data(), static_cast<std::streamsize>(buffer_.size()));
+        buffer_.clear();
+    }
+
+    std::ofstream file_;
+    std::string   buffer_;
+};
+
 // Write a JSON string literal (with proper escaping) to a stream.
-static void JsonStr(std::ostream& os, std::string_view s)
+template<typename Out>
+static void JsonStr(Out& os, std::string_view s)
 {
     os << '"';
-    for (char ch : s)
+    std::size_t plain = 0; // start of the characters not written yet
+    for (std::size_t i = 0; i < s.size(); ++i)
     {
-        const unsigned char c = static_cast<unsigned char>(ch);
+        const char          ch = s[i];
+        const unsigned char c  = static_cast<unsigned char>(ch);
+        if (c >= 0x20 && ch != '"' && ch != '\\') continue;
+        os << s.substr(plain, i - plain);
+        plain = i + 1;
         switch (ch)
         {
         case '"':  os << "\\\""; break;
@@ -64,16 +114,14 @@ static void JsonStr(std::ostream& os, std::string_view s)
         case '\b': os << "\\b";  break;
         case '\f': os << "\\f";  break;
         default:
-            if (c < 0x20)
-            {
-                char u[8];
-                std::snprintf(u, sizeof(u), "\\u%04x", c);
-                os << u;
-            }
-            else os << ch;
+        {
+            char u[8];
+            std::snprintf(u, sizeof(u), "\\u%04x", c);
+            os << u;
+        }
         }
     }
-    os << '"';
+    os << s.substr(plain) << '"';
 }
 
 static std::string NowIso8601()
@@ -112,7 +160,7 @@ static void Pause()
 // functions.json : [ { name, rva, va, rva_hex, va_hex, size }, ... ]
 static std::size_t WriteFunctions(const fs::path& out, const MemPDB::PDB& pdb, uint64_t base)
 {
-    std::ofstream o(out, std::ios::binary);
+    TableFile o(out);
     o << "[\n";
     const std::size_t n = pdb.FunctionCount();
     for (std::size_t i = 0; i < n; ++i)
@@ -135,7 +183,7 @@ static std::size_t WriteFunctions(const fs::path& out, const MemPDB::PDB& pdb, u
 // function_args.json : [ { name, rva, va, arg_count, args:[{name,type,size,offset}] } ]
 static std::size_t WriteFunctionArgs(const fs::path& out, const MemPDB::PDB& pdb, uint64_t base)
 {
-    std::ofstream o(out, std::ios::binary);
+    TableFile o(out);
     o << "[\n";
     const std::size_t n = pdb.FunctionCount();
     for (std::size_t i = 0; i < n; ++i)
@@ -169,7 +217,7 @@ static std::size_t WriteFunctionArgs(const fs::path& out, const MemPDB::PDB& pdb
 // structures.json : [ { name, size, field_count, fields:[{name,type,offset,size}] } ]
 static std::size_t WriteStructures(const fs::path& out, const MemPDB::PDB& pdb)
 {
-    std::ofstream o(out, std::ios::binary);
+    TableFile o(out);
     o << "[\n";
     const std::size_t n = pdb.StructCount();
     for (std::size_t i = 0; i < n; ++i)
@@ -200,7 +248,7 @@ static std::size_t WriteStructures(const fs::path& out, const MemPDB::PDB& pdb)
 }
 
 // Writes one global record as a JSON object (no trailing comma or newline).
-static void WriteGlobalRecord(std::ostream& o, const MemPDB::Global& g, uint64_t base)
+static void WriteGlobalRecord(TableFile& o, const MemPDB::Global& g, uint64_t base)
 {
     const uint64_t va = base + g.RVA;
     o << "{ \"name\": ";
@@ -215,7 +263,7 @@ static void WriteGlobalRecord(std::ostream& o, const MemPDB::Global& g, uint64_t
 // globals.json : all data globals [ { name, rva, va, rva_hex, va_hex, kind }, ... ]
 static std::size_t WriteGlobals(const fs::path& out, const MemPDB::PDB& pdb, uint64_t base)
 {
-    std::ofstream o(out, std::ios::binary);
+    TableFile o(out);
     o << "[\n";
     const std::size_t n = pdb.GlobalCount();
     for (std::size_t i = 0; i < n; ++i)
@@ -234,7 +282,7 @@ static std::size_t WriteGlobalsOfKind(const fs::path& out, const MemPDB::PDB& pd
                                       MemPDB::SymbolKind kind, uint64_t base)
 {
     const auto entries = pdb.GlobalsOfKind(kind);
-    std::ofstream o(out, std::ios::binary);
+    TableFile o(out);
     o << "[\n";
     const std::size_t n = entries.size();
     for (std::size_t i = 0; i < n; ++i)

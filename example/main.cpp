@@ -1,3 +1,4 @@
+#define _CRT_SECURE_NO_WARNINGS // std::getenv is fine here
 #include <MemPDB/MemPDB.hpp>
 
 #include <chrono>

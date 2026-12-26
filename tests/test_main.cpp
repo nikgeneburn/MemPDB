@@ -22,6 +22,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <initializer_list>
 #include <string>
@@ -161,6 +162,69 @@ static std::size_t DiffSize(const std::vector<Snap>& a, const std::vector<Snap>&
     for (std::size_t i = 0; i < a.size(); ++i)
         if (a[i].size != b[i].size) ++bad;
     return bad;
+}
+
+// ---- fragmentation ----------------------------------------------------------
+// The same PDB with its blocks in reverse order, so that no stream has two
+// adjacent blocks left. Streams are read in place, which makes every record that
+// crosses into another block a special case; real files have very few of them.
+static std::vector<std::byte> ReverseBlocks(const std::vector<std::byte>& pdb)
+{
+    std::vector<std::byte> out = pdb;
+    auto get = [&](std::size_t at) { uint32_t v; std::memcpy(&v, pdb.data() + at, 4); return v; };
+    auto put = [&](std::size_t at, uint32_t v) { std::memcpy(out.data() + at, &v, 4); };
+
+    // Superblock: magic[32], block size, free map, block count, directory size, 0, block map
+    const std::size_t blockSize = get(32);
+    const uint32_t    count     = get(40), directorySize = get(44), blockMap = get(52);
+    auto moved = [&](uint32_t block) { return block == 0 ? 0 : count - block; };
+    for (uint32_t b = 1; b < count; ++b)
+        std::memcpy(out.data() + moved(b) * blockSize, pdb.data() + b * blockSize, blockSize);
+    put(52, moved(blockMap));
+
+    // The block map lists the blocks of the directory, which is { stream count,
+    // size of each stream, blocks of each stream }.
+    const uint32_t firstBlockEntry = 1 + get(get(blockMap * blockSize) * blockSize);
+    for (uint32_t i = 0; i < directorySize / 4; ++i)
+    {
+        const std::size_t mapEntry = 4 * (i * 4 / blockSize), offset = i * 4 % blockSize;
+        const uint32_t    block    = get(blockMap * blockSize + mapEntry);
+        put(moved(blockMap) * blockSize + mapEntry, moved(block));
+        if (i >= firstBlockEntry)
+            put(moved(block) * blockSize + offset, moved(get(block * blockSize + offset)));
+    }
+    return out;
+}
+
+static bool SameContents(const std::vector<std::byte>& x, const std::vector<std::byte>& y)
+{
+    const auto a = MemPDB::PDB::ParseFromMemory(x);
+    const auto b = MemPDB::PDB::ParseFromMemory(y);
+    if (a.FunctionCount() != b.FunctionCount() || a.GlobalCount() != b.GlobalCount() ||
+        a.StructCount() != b.StructCount()) return false;
+
+    for (std::size_t i = 0; i < a.FunctionCount(); ++i)
+    {
+        const auto f = a.FunctionAt(i), g = b.FunctionAt(i);
+        if (f.Name != g.Name || f.RVA != g.RVA || f.Size != g.Size || f.ArgumentCount != g.ArgumentCount) return false;
+        for (uint32_t k = 0; k < f.ArgumentCount; ++k)
+            if (f.Arguments[k].Name != g.Arguments[k].Name || f.Arguments[k].TypeName != g.Arguments[k].TypeName ||
+                f.Arguments[k].Offset != g.Arguments[k].Offset) return false;
+    }
+    for (std::size_t i = 0; i < a.GlobalCount(); ++i)
+    {
+        const auto f = a.GlobalAt(i), g = b.GlobalAt(i);
+        if (f.Name != g.Name || f.RVA != g.RVA || f.Kind != g.Kind) return false;
+    }
+    for (std::size_t i = 0; i < a.StructCount(); ++i)
+    {
+        const auto s = a.StructAt(i), t = b.StructAt(i);
+        if (s.Name != t.Name || s.Size != t.Size || s.FieldCount != t.FieldCount) return false;
+        for (uint32_t k = 0; k < s.FieldCount; ++k)
+            if (s.Fields[k].Name != t.Fields[k].Name || s.Fields[k].TypeName != t.Fields[k].TypeName ||
+                s.Fields[k].Offset != t.Fields[k].Offset || s.Fields[k].Size != t.Fields[k].Size) return false;
+    }
+    return true;
 }
 
 // =============================================================================
@@ -409,6 +473,11 @@ int main(int argc, char** argv)
         }
         Check(match, "ResolveFunction RVA matches enumerated entry");
     }
+
+    Out("  [fragmented file]\n");
+    Check(SameContents(pub, ReverseBlocks(pub)), "blocks in reverse order parse to the same result");
+    if (!fixture.empty())
+        Check(SameContents(fixture, ReverseBlocks(fixture)), "fixture: blocks in reverse order parse to the same result");
 
     // Fixture: real size/argument ground truth -------------------------------
     if (!fixture.empty())
