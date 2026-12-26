@@ -153,7 +153,7 @@ namespace MemPDB
         std::size_t moduleCount = 0;  // module streams processed
         std::size_t moduleBytes = 0;  // total bytes across module symbol streams
         std::size_t procsParsed = 0;  // proc records found across module streams
-        std::size_t procMatches = 0;  // procs matched to a public function
+        std::size_t procMatches = 0;  // procs at the address of a public function
         std::size_t structCount = 0;  // struct/class/union layouts decoded
     };
 
@@ -183,19 +183,22 @@ namespace MemPDB
 
     struct Argument
     {
-        std::string_view Name;
-        std::string_view TypeName;
-        uint32_t         Size;
-        uint32_t         Offset;
+        std::string_view Name;     // empty if it is unnamed or not known
+        std::string_view TypeName; // rendered type, e.g. "const char*"; "..." if variadic
+        uint32_t         Size;     // size of the type in bytes (0 if unknown)
+        uint32_t         Offset;   // from the stack or frame register (0 if unknown)
     };
 
+    // Sizes and arguments come from the debug info at the function's address. Where
+    // the linker folded functions with the same code into one, the arguments stay
+    // empty if it is not clear which of them belong to this function.
     struct Function
     {
-        std::string_view          Name;
+        std::string_view          Name;          // decorated if C++
         uint32_t                  RVA;
-        uint32_t                  Size;
+        uint32_t                  Size;          // in bytes (0 if unknown)
         uint32_t                  ArgumentCount;
-        std::span<const Argument> Arguments;
+        std::span<const Argument> Arguments;     // as declared, so without `this`
     };
 
     // A named global variable from the public symbol stream.

@@ -100,10 +100,30 @@ namespace MemPDB::detail
         uint16_t Register;
     };
 
-    struct FrameRelSymPayload
+    struct BPRelSym32Payload
     {
         uint32_t Offset;
         uint32_t TypeIndex;
+    };
+
+    struct RegisterSymPayload
+    {
+        uint32_t TypeIndex;
+        uint16_t Register;
+    };
+
+    struct LocalSymPayload
+    {
+        uint32_t TypeIndex;
+        uint16_t Flags;
+    };
+    inline constexpr uint16_t kLocalFlag_Parameter = 0x1;
+
+    // How all records that open a scope start: offsets in the module's symbols.
+    struct ScopeSymPayload
+    {
+        uint32_t Parent;
+        uint32_t End;
     };
 
     struct TPIStreamHeader
@@ -161,9 +181,16 @@ namespace MemPDB::detail
     inline constexpr uint16_t kS_GPROC32_ID = 0x1147; // modern MSVC: type idx -> IPI
     inline constexpr uint16_t kS_LPROC32_ID = 0x1146;
     inline constexpr uint16_t kS_REGREL32   = 0x1111;
-    inline constexpr uint16_t kS_FRAMEREL   = 0x1101;
+    inline constexpr uint16_t kS_BPREL32    = 0x110B;
+    inline constexpr uint16_t kS_REGISTER   = 0x1106;
+    inline constexpr uint16_t kS_LOCAL      = 0x113E; // variable in optimized code; Clang: any variable
     inline constexpr uint16_t kS_END        = 0x0006;
     inline constexpr uint16_t kS_ENDPROC    = 0x114F;
+
+    // Scopes nested in a proc.
+    inline constexpr uint16_t kS_BLOCK32     = 0x1103;
+    inline constexpr uint16_t kS_INLINESITE  = 0x114D;
+    inline constexpr uint16_t kS_INLINESITE2 = 0x115D;
 
     inline constexpr uint16_t kLF_POINTER   = 0x1002;
     inline constexpr uint16_t kLF_PROCEDURE = 0x1008;

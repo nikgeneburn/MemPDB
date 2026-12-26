@@ -18,8 +18,8 @@ Category files under `globals_*.json` are written only when that category is
 non-empty.
 
 Public / stripped PDBs (for example Microsoft symbol-server downloads) usually
-have `size: 0` and empty `args` arrays. Argument names/types and proc sizes need
-a private PDB built with full debug info.
+have `size: 0` for most functions and only empty `args` arrays. Argument
+names/types and the other sizes need a private PDB built with full debug info.
 
 ## Usage
 

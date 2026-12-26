@@ -32,17 +32,17 @@ Measured with the bundled harness (`mempdb_tests`), best of 100 RDTSC runs after
 
 <table>
 <tr><th>Config</th><th>Windows (MSVC)</th><th>Linux (WSL / GCC)</th><th>Resident</th></tr>
-<tr><td>Functions + RVAs only</td><td><b>0.23 ms</b></td><td><b>0.09 ms</b></td><td>~137 KB</td></tr>
-<tr><td>Globals only</td><td>0.12 ms</td><td>0.05 ms</td><td>~99 KB</td></tr>
-<tr><td>Structs only</td><td>0.31 ms</td><td>0.16 ms</td><td>~337 KB</td></tr>
-<tr><td>Everything</td><td><b>0.66 ms</b></td><td><b>0.51 ms</b></td><td>~590 KB</td></tr>
-<tr><td>Everything, no interning</td><td>0.61 ms</td><td>0.53 ms</td><td>~2.1 MB</td></tr>
+<tr><td>Functions + RVAs only</td><td><b>0.21 ms</b></td><td><b>0.09 ms</b></td><td>~137 KB</td></tr>
+<tr><td>Globals only</td><td>0.12 ms</td><td>0.06 ms</td><td>~99 KB</td></tr>
+<tr><td>Structs only</td><td>0.28 ms</td><td>0.14 ms</td><td>~337 KB</td></tr>
+<tr><td>Everything</td><td><b>0.61 ms</b></td><td><b>0.45 ms</b></td><td>~590 KB</td></tr>
+<tr><td>Everything, no interning</td><td>0.55 ms</td><td>0.46 ms</td><td>~2.1 MB</td></tr>
 <tr><td>Name lookup</td><td>~30 ns</td><td>~25 ns</td><td></td></tr>
 </table>
 
-* Asking for **function names only** is about 3 to 6x faster than parsing everything
+* Asking for **function names only** is about 3 to 5x faster than parsing everything
 * **String interning** frees the raw PDB, which cuts steady state memory about **3.7x** (2.1 MB to 590 KB)
-* Accuracy suite: **73/73** checks with the fixture PDB; **40/40** with a public PDB alone
+* Accuracy suite: **86/86** checks with the fixture PDB; **40/40** with a public PDB alone
 
 Full matrix and methodology: [`benchmark.md`](benchmark.md).
 
@@ -89,7 +89,8 @@ auto pdb2 = MemPDB::PDB::ParseFromMemory(std::move(buf), o);
 1. Need RVAs only: `FunctionsOnly` / `NamesAndRVAs` / `GlobalsOnly`.
 2. Need sizes *or* args: you already pay for the module stream walk; take both.
 3. Keep `InternStrings = true` for production (big memory win after parse).
-4. Public Microsoft PDBs have **no** private argument names or proc sizes. Those fields stay empty unless you parse a private (`/Zi`) PDB.
+4. Public Microsoft PDBs have **no** argument names or types, and sizes for only some functions (1,050 of 4,484 in `ntdll`). The other fields stay empty unless you parse a private (`/Zi`) PDB.
+5. Sizes and arguments are matched by address, so C++ functions have them too. Arguments leave out the implicit `this`. They are empty where the linker folded different functions into one (`/OPT:ICF`) and it is not clear whose they are.
 
 ## Examples
 

@@ -25,7 +25,9 @@
 #include <cstring>
 #include <fstream>
 #include <initializer_list>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -209,7 +211,7 @@ static bool SameContents(const std::vector<std::byte>& x, const std::vector<std:
         if (f.Name != g.Name || f.RVA != g.RVA || f.Size != g.Size || f.ArgumentCount != g.ArgumentCount) return false;
         for (uint32_t k = 0; k < f.ArgumentCount; ++k)
             if (f.Arguments[k].Name != g.Arguments[k].Name || f.Arguments[k].TypeName != g.Arguments[k].TypeName ||
-                f.Arguments[k].Offset != g.Arguments[k].Offset) return false;
+                f.Arguments[k].Size != g.Arguments[k].Size || f.Arguments[k].Offset != g.Arguments[k].Offset) return false;
     }
     for (std::size_t i = 0; i < a.GlobalCount(); ++i)
     {
@@ -225,6 +227,28 @@ static bool SameContents(const std::vector<std::byte>& x, const std::vector<std:
                 s.Fields[k].Offset != t.Fields[k].Offset || s.Fields[k].Size != t.Fields[k].Size) return false;
     }
     return true;
+}
+
+// ---- arguments ---------------------------------------------------------------
+// First function whose (possibly decorated) name starts with `prefix`.
+static std::optional<MemPDB::Function> FindByPrefix(const MemPDB::PDB& pdb, std::string_view prefix)
+{
+    for (std::size_t i = 0; i < pdb.FunctionCount(); ++i)
+        if (const auto f = pdb.FunctionAt(i); f.Name.substr(0, prefix.size()) == prefix) return f;
+    return std::nullopt;
+}
+
+// "int a, double b"
+static std::string ArgumentText(const MemPDB::Function& f)
+{
+    std::string text;
+    for (const auto& arg : f.Arguments)
+    {
+        if (!text.empty()) text += ", ";
+        text += arg.TypeName;
+        if (!arg.Name.empty()) (text += ' ') += arg.Name;
+    }
+    return text;
 }
 
 // =============================================================================
@@ -518,6 +542,40 @@ int main(int argc, char** argv)
             Check(f->Size > 0, buf);
             std::snprintf(buf, sizeof(buf), "%s argc == %u (got %u)", e.name, e.argc, f->ArgumentCount);
             Check(f->ArgumentCount == e.argc, buf);
+        }
+
+        // Decorated names are given up to the part that encodes the types.
+        struct ExArgs { const char* name; const char* args; };
+        const ExArgs xargs[] = {
+            { "fixture_mixed",             "int a, double b, char c" },
+            { "fixture_variadic",          "const char* format, ..." },
+            { "fixture_widths",            "HRESULT code, char8_t c8, char16_t c16, char32_t c32" },
+            { "fixture_optimized",         "int first, int unused, int last" },
+            { "?area@FixtureShape@@",      "" },
+            { "?scale@FixtureShape@@",     "int factor, double by" },
+            { "?count@FixtureShape@@",     "char kind, long limit" },
+            { "?FixtureFoldedInt@@",       "const int* number" },
+            { "?FixtureFoldedFloat@@",     "const float* real" },
+            { "??$FixtureFoldedAny@H@@",   "" }, // one of them, but which?
+            { "??$FixtureFoldedAny@M@@",   "" },
+        };
+        for (const auto& x : xargs)
+        {
+            const auto f = FindByPrefix(pdb, x.name);
+            char buf[160];
+            std::snprintf(buf, sizeof(buf), "%s has a size and arguments (%s), got (%s)",
+                          x.name, x.args, f ? ArgumentText(*f).c_str() : "no such function");
+            Check(f && f->Size > 0 && ArgumentText(*f) == x.args, buf);
+        }
+        {
+            const auto a = FindByPrefix(pdb, "?FixtureFoldedInt@@"), b = FindByPrefix(pdb, "?FixtureFoldedFloat@@"),
+                       c = FindByPrefix(pdb, "??$FixtureFoldedAny@H@@");
+            Check(a && b && c && a->RVA == b->RVA && a->RVA == c->RVA, "folded functions share an address");
+            const auto w = FindByPrefix(pdb, "fixture_widths"), p = FindByPrefix(pdb, "fixture_ptr");
+            Check(w && w->ArgumentCount == 4 && w->Arguments[0].Size == 4 && w->Arguments[1].Size == 1 &&
+                  w->Arguments[2].Size == 2 && w->Arguments[3].Size == 4 &&
+                  p && p->ArgumentCount == 2 && p->Arguments[0].Size == 8 && p->Arguments[1].Size == 4,
+                  "argument sizes are those of their types");
         }
 
         // -- struct layout ground truth --------------------------------------

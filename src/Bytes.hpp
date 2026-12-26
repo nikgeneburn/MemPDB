@@ -93,30 +93,21 @@ namespace MemPDB::detail
         std::size_t length;
     };
 
-    // Hash over the words of a name, the last of which is padded with zeros. Every
-    // name has such a last word, even if it is all padding.
-    inline uint64_t MixName(uint64_t h, uint64_t word) noexcept
-    {
-        return (std::rotl(h, 23) ^ word) * 0x9E3779B97F4A7C15ull;
-    }
-    inline uint64_t FinishHash(uint64_t h) noexcept
-    {
-        h = (h ^ (h >> 32)) * 0x9E3779B97F4A7C15ull;
-        return h ^ (h >> 32);
-    }
-
-    // strnlen and hash in a single pass. Runs once per struct member and proc,
-    // where the call would cost a good part of what the work does.
+    // strnlen and hash in a single pass. Runs once per struct member, where the
+    // call would cost a good part of what the work does. Every name has a last word
+    // that is padded with zeros, even if it is all padding.
     MEMPDB_FORCEINLINE NameHash HashName(const char* s, std::size_t max) noexcept
     {
+        constexpr uint64_t kMultiplier = 0x9E3779B97F4A7C15ull;
         uint64_t h = 0;
         for (std::size_t i = 0;; i += 8)
         {
             const uint64_t word = FirstBytes(Load<uint64_t>(s + i), max - i);
             const uint64_t zero = ZeroBytes(word);
-            h = MixName(h, BeforeZero(word, zero));
-            if (zero)
-                return { FinishHash(h), i + static_cast<std::size_t>(std::countr_zero(zero)) / 8 };
+            h = (std::rotl(h, 23) ^ BeforeZero(word, zero)) * kMultiplier;
+            if (!zero) continue;
+            h = (h ^ (h >> 32)) * kMultiplier;
+            return { h ^ (h >> 32), i + static_cast<std::size_t>(std::countr_zero(zero)) / 8 };
         }
     }
 
@@ -149,24 +140,6 @@ namespace MemPDB::detail
             std::memcpy(dst, &v, sizeof(v));
             if (const uint64_t zero = ZeroBytes(v))
                 return dst + std::countr_zero(zero) / 8;
-        }
-    }
-
-    // The same, and hashes the name like HashName does.
-    inline char* CopyName(char* dst, const char* src, uint64_t& hash) noexcept
-    {
-        uint64_t h = 0;
-        for (;; src += 8, dst += 8)
-        {
-            const uint64_t v = Load<uint64_t>(src);
-            std::memcpy(dst, &v, sizeof(v));
-            const uint64_t zero = ZeroBytes(v);
-            h = MixName(h, BeforeZero(v, zero));
-            if (zero)
-            {
-                hash = FinishHash(h);
-                return dst + std::countr_zero(zero) / 8;
-            }
         }
     }
 }

@@ -14,6 +14,7 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace MemPDB::detail
@@ -274,65 +275,10 @@ namespace MemPDB::detail
             return out;
         }
 
-        // Finds functions by exact name, to match them with the procs in the module
-        // streams. Most procs of a C++ module have no public symbol of the same
-        // (undecorated) name, so misses have to be cheap.
-        class FunctionIndex
-        {
-        public:
-            static constexpr uint32_t kNone = ~0u;
-
-            FunctionIndex(const ParseResult& tables, std::size_t functionCount)
-                : tables_(tables), slots_(std::bit_ceil(functionCount + functionCount / 2 + 1)) {}
-
-            // Of several functions with the same name, the first one added counts.
-            void Add(uint32_t function, uint64_t hash) noexcept
-            {
-                std::size_t slot = First(hash);
-                for (; slots_[slot].function; slot = Next(slot))
-                    if (slots_[slot].tag == Tag(hash) &&
-                        tables_.FunctionName(slots_[slot].function - 1) == tables_.FunctionName(function))
-                        return;
-                slots_[slot] = { Tag(hash), function + 1 };
-            }
-
-            // `name` ends at a NUL or after `max` bytes.
-            uint32_t Find(const char* name, std::size_t max) const noexcept
-            {
-                const auto [hash, length] = HashName(name, max);
-                for (std::size_t slot = First(hash); slots_[slot].function; slot = Next(slot))
-                {
-                    if (slots_[slot].tag != Tag(hash)) continue;
-                    const uint32_t         function  = slots_[slot].function - 1;
-                    const std::string_view candidate = tables_.FunctionName(function);
-                    if (candidate.size() == length && SameBytes(candidate.data(), name, length))
-                        return function;
-                }
-                return kNone;
-            }
-
-        private:
-            struct Slot
-            {
-                uint32_t tag;
-                uint32_t function; // index + 1; 0 marks an empty slot
-            };
-
-            static uint32_t Tag(uint64_t hash) noexcept { return static_cast<uint32_t>(hash >> 32); }
-            std::size_t First(uint64_t hash) const noexcept
-            {
-                return static_cast<std::size_t>(hash) & (slots_.size() - 1);
-            }
-            std::size_t Next(std::size_t slot) const noexcept { return (slot + 1) & (slots_.size() - 1); }
-
-            const ParseResult& tables_;
-            std::vector<Slot>  slots_; // power of two, always with an empty slot
-        };
-
         // Splits the sorted symbols into the function and global tables and copies
-        // their names next to each other. Also fills `index`, if given.
+        // their names next to each other.
         void BuildSymbolTables(const PublicSymbols& symbols, const SectionTable& sections,
-                               uint32_t kindMask, ParseResult& out, FunctionIndex* index)
+                               uint32_t kindMask, ParseResult& out)
         {
             const std::size_t globalCount = symbols.keys.size() - symbols.functionCount;
             if (symbols.functionCount) out.functions.reserve(symbols.functionCount + 1);
@@ -351,7 +297,6 @@ namespace MemPDB::detail
             char* const base     = out.symbolNames.data.get();
             char*       function = base;
             char*       global   = base + globalNames;
-            uint64_t    hash     = 0; // of the last function name
             constexpr std::size_t kAhead = 16;
             for (std::size_t i = 0; i < symbols.keys.size(); ++i)
             {
@@ -366,14 +311,7 @@ namespace MemPDB::detail
                 if (sym.PublicSymFlags & kPubSymFlag_Function)
                 {
                     out.functions.push_back({ static_cast<uint32_t>(function - base), rva });
-                    if (index)
-                    {
-                        // Only now that the next name has a start is the previous one complete.
-                        if (out.functions.size() > 1)
-                            index->Add(static_cast<uint32_t>(out.functions.size() - 2), hash);
-                        function = CopyName(function, key.name, hash);
-                    }
-                    else function = CopyName(function, key.name);
+                    function = CopyName(function, key.name);
                 }
                 else
                 {
@@ -387,39 +325,94 @@ namespace MemPDB::detail
                     global = end;
                 }
             }
-            if (symbols.functionCount)
-            {
-                out.functions.push_back({ static_cast<uint32_t>(function - base), 0 });
-                if (index) index->Add(static_cast<uint32_t>(out.FunctionCount() - 1), hash);
-            }
-            if (globalCount) out.globals.push_back({ static_cast<uint32_t>(global - base), 0 });
+            if (symbols.functionCount) out.functions.push_back({ static_cast<uint32_t>(function - base), 0 });
+            if (globalCount)           out.globals.push_back({ static_cast<uint32_t>(global - base), 0 });
             out.functionGuide = BuildGuide(out.FunctionCount(), [&](std::size_t i) { return out.FunctionName(i); });
             out.globalGuide   = BuildGuide(out.GlobalCount(),   [&](std::size_t i) { return out.GlobalName(i); });
         }
 
         // ---- module streams ---------------------------------------------------
 
+        // Finds functions by address, to match them with the procs in the module
+        // streams. Those have undecorated names, so for C++ the names do not match.
+        // Several functions can be at one address: aliases, and functions that the
+        // linker folded into one because their code is the same.
+        class FunctionsByAddress
+        {
+        public:
+            static constexpr uint32_t kNone = ~0u;
+
+            explicit FunctionsByAddress(const ParseResult& tables)
+                : first_(tables.FunctionCount()),
+                  slots_(std::bit_ceil(first_.size() + first_.size() / 2 + 2)),
+                  shift_(32 - std::countr_zero(slots_.size()))
+            {
+                for (std::size_t i = 0; i < first_.size(); ++i)
+                {
+                    const uint32_t rva  = tables.functions[i].rva;
+                    Slot&          slot = slots_[SlotOf(rva)];
+                    if (slot.rva == 0) slot = { rva, static_cast<uint32_t>(i) };
+                    first_[i] = slot.function;
+                }
+            }
+
+            // The first function at an address, or kNone.
+            uint32_t Find(uint32_t rva) const noexcept { return slots_[SlotOf(rva)].function; }
+
+            // The first function at the address of the given one.
+            uint32_t First(std::size_t function) const noexcept { return first_[function]; }
+
+        private:
+            struct Slot
+            {
+                uint32_t rva      = 0; // no function is at 0, so that marks an empty slot
+                uint32_t function = kNone;
+            };
+
+            // The slot of an address, or the empty one where it belongs.
+            std::size_t SlotOf(uint32_t rva) const noexcept
+            {
+                std::size_t slot = (rva * 0x9E3779B1u) >> shift_;
+                while (slots_[slot].rva != rva && slots_[slot].rva != 0) slot = (slot + 1) & (slots_.size() - 1);
+                return slot;
+            }
+
+            std::vector<uint32_t> first_;
+            std::vector<Slot>     slots_; // power of two, always with an empty slot
+            int                   shift_;
+        };
+
         struct ProcMatch
         {
             const std::byte* record;   // the proc's symbol record
-            const std::byte* end;      // end of its module's symbols
-            uint32_t         function; // table index
+            const std::byte* end;      // its end record; right after `record` if that is not known
+            uint32_t         function; // the first one at its address
+            uint32_t         size;
 
             uint16_t         Kind() const noexcept { return Load<uint16_t>(record + 2); }
             ProcSym32Payload Proc() const noexcept { return Load<ProcSym32Payload>(record + 4); }
+            std::string_view Name() const noexcept
+            {
+                const auto* name = reinterpret_cast<const char*>(record + 4 + sizeof(ProcSym32Payload));
+                return { name, NameLength(name, Load<uint16_t>(record) - 2 - sizeof(ProcSym32Payload)) };
+            }
         };
 
-        bool IsProc(uint16_t kind) noexcept
+        struct ProcMatches
         {
-            return kind == kS_GPROC32 || kind == kS_LPROC32 ||
-                   kind == kS_GPROC32_ID || kind == kS_LPROC32_ID;
-        }
+            std::vector<ProcMatch> procs;           // in module order
+            bool                   typed   = false; // stripped PDBs have procs without a type
+            bool                   usesIds = false; // whether a type is given by an IPI record
+        };
+
+        bool IsIdProc(uint16_t kind) noexcept { return kind == kS_GPROC32_ID || kind == kS_LPROC32_ID; }
+        bool IsProc(uint16_t kind) noexcept { return kind == kS_GPROC32 || kind == kS_LPROC32 || IsIdProc(kind); }
         bool IsScopeEnd(uint16_t kind) noexcept { return kind == kS_END || kind == kS_ENDPROC; }
 
-        // Reports every proc in a module's symbols whose name is in the function
-        // table; returns the number of procs seen.
-        std::size_t ScanProcs(std::span<const std::byte> symbols, const FunctionIndex& functions,
-                              std::vector<ProcMatch>& matches)
+        // Collects the procs in a module's symbols that are at the address of a
+        // function; returns the number of procs seen.
+        std::size_t ScanProcs(std::span<const std::byte> symbols, const SectionTable& sections,
+                              const FunctionsByAddress& functions, ProcMatches& matches)
         {
             if (symbols.size() < 4) return 0;
             const std::byte* const begin = symbols.data();
@@ -432,24 +425,28 @@ namespace MemPDB::detail
                 if (len < 2 || len + 2 > static_cast<std::size_t>(end - p)) break;
                 const std::byte* next = p + len + 2;
 
-                if (IsProc(Load<uint16_t>(p + 2)) && len - 2 > sizeof(ProcSym32Payload))
+                const uint16_t kind = Load<uint16_t>(p + 2);
+                if (IsProc(kind) && len - 2 > sizeof(ProcSym32Payload))
                 {
                     ++procs;
                     // Locals, blocks and inline sites are ~90% of the bytes. The
                     // proc says where its end record is, so skip them -- unless
                     // that is not where it points, then just keep walking.
-                    const std::size_t scopeEnd = Load<ProcSym32Payload>(p + 4).End;
+                    const auto        proc     = Load<ProcSym32Payload>(p + 4);
+                    const std::size_t scopeEnd = proc.End;
                     const bool        skip     = scopeEnd > static_cast<std::size_t>(p - begin) &&
                                                  scopeEnd <= symbols.size() - 4;
                     if (skip) Prefetch(begin + scopeEnd);
-
-                    const std::byte* const name = p + 4 + sizeof(ProcSym32Payload);
-                    const uint32_t function = functions.Find(reinterpret_cast<const char*>(name),
-                                                             static_cast<std::size_t>(next - name));
-                    if (function != FunctionIndex::kNone) matches.push_back({ p, end, function });
-
+                    const uint32_t function = functions.Find(sections.Resolve(proc.Segment, proc.Offset));
                     if (skip && IsScopeEnd(Load<uint16_t>(begin + scopeEnd + 2)))
                         next = begin + scopeEnd;
+
+                    if (function != FunctionsByAddress::kNone)
+                    {
+                        matches.procs.push_back({ p, next, function, proc.ProcLen });
+                        matches.typed   |= proc.TypeIndex != 0;
+                        matches.usesIds |= IsIdProc(kind);
+                    }
                 }
                 p = next;
             }
@@ -491,10 +488,9 @@ namespace MemPDB::detail
             return modules;
         }
 
-        // All procs with a function of the same name, in module order.
-        std::vector<ProcMatch> MatchProcs(MSFReader& msf, const DBIStreamHeader& dbi,
-                                          const FunctionIndex& functions, bool parallel,
-                                          MemPDB::ParseInfo& info)
+        // All procs at the address of a function.
+        ProcMatches MatchProcs(MSFReader& msf, const DBIStreamHeader& dbi, const SectionTable& sections,
+                               const FunctionsByAddress& functions, bool parallel, MemPDB::ParseInfo& info)
         {
             const std::vector<ModuleStream> modules = ListModules(msf, dbi);
             info.moduleCount = modules.size();
@@ -519,11 +515,11 @@ namespace MemPDB::detail
             const bool goParallel = parallel && info.moduleBytes >= kParallelByteThreshold;
 
             // Several modules per chunk; keeping one list per chunk preserves the
-            // module order, which decides between multiple procs of one name.
+            // module order, so that the result does not depend on the threads.
             struct Chunk
             {
-                std::vector<ProcMatch> matches;
-                std::size_t            procs = 0;
+                ProcMatches matches;
+                std::size_t procs = 0;
             };
             std::vector<Chunk> chunks(
                 goParallel ? std::min<std::size_t>(symbols.size(), 128) : 1);
@@ -532,18 +528,21 @@ namespace MemPDB::detail
                 Chunk chunk; // local, so that threads do not share its cache line
                 const std::size_t last = symbols.size() * (c + 1) / chunks.size();
                 for (std::size_t i = symbols.size() * c / chunks.size(); i < last; ++i)
-                    chunk.procs += ScanProcs(symbols[i], functions, chunk.matches);
+                    chunk.procs += ScanProcs(symbols[i], sections, functions, chunk.matches);
                 chunks[c] = std::move(chunk);
             });
 
-            std::vector<ProcMatch> matches = std::move(chunks[0].matches);
+            ProcMatches matches = std::move(chunks[0].matches);
             info.procsParsed = chunks[0].procs;
             for (std::size_t c = 1; c < chunks.size(); ++c)
             {
-                matches.insert(matches.end(), chunks[c].matches.begin(), chunks[c].matches.end());
+                const ProcMatches& more = chunks[c].matches;
+                matches.procs.insert(matches.procs.end(), more.procs.begin(), more.procs.end());
+                matches.typed   |= more.typed;
+                matches.usesIds |= more.usesIds;
                 info.procsParsed += chunks[c].procs;
             }
-            info.procMatches = matches.size();
+            info.procMatches = matches.procs.size();
             return matches;
         }
 
@@ -664,6 +663,9 @@ namespace MemPDB::detail
             case 0x75: return "unsigned int";
             case 0x76: return "__int64";
             case 0x77: return "unsigned __int64";
+            case 0x7A: return "char16_t";
+            case 0x7B: return "char32_t";
+            case 0x7C: return "char8_t";
             default:   return "int";
             }
         }
@@ -675,9 +677,9 @@ namespace MemPDB::detail
             switch (t & 0xFF)
             {
             case 0x00: case 0x03: return 0;  // void
-            case 0x10: case 0x20: case 0x30: case 0x70: return 1;
-            case 0x11: case 0x21: case 0x71: case 0x72: case 0x73: return 2;
-            case 0x12: case 0x22: case 0x40: case 0x74: case 0x75: return 4;
+            case 0x10: case 0x20: case 0x30: case 0x70: case 0x7C: return 1;
+            case 0x11: case 0x21: case 0x71: case 0x72: case 0x73: case 0x7A: return 2;
+            case 0x08: case 0x12: case 0x22: case 0x40: case 0x74: case 0x75: case 0x7B: return 4;
             case 0x13: case 0x23: case 0x41: case 0x76: case 0x77: return 8;
             default:   return 0;
             }
@@ -715,6 +717,12 @@ namespace MemPDB::detail
                          static_cast<uint32_t>(hash >> 32) };
                 size_ += length;
                 return slot.ref;
+            }
+
+            bool Equal(StringRef a, StringRef b) const noexcept
+            {
+                const char* const bytes = bytes_.data.get();
+                return a.length == b.length && SameBytes(bytes + a.offset, bytes + b.offset, a.length);
             }
 
             // The final strings, without the spare capacity.
@@ -803,6 +811,8 @@ namespace MemPDB::detail
                 {
                     if (typeIdx < kFirstRecord)
                     {
+                        // The last parameter of a variadic function has no type.
+                        if (typeIdx == 0 && depth == 0) break;
                         // Bits 8-10 are the pointer mode; non-zero means the
                         // primitive is itself a pointer (e.g. void* == 0x0603).
                         leaf = GetPrimitiveName(typeIdx);
@@ -924,90 +934,231 @@ namespace MemPDB::detail
 
         struct ArgumentList
         {
-            uint32_t function;
-            uint32_t firstMember;
-            uint32_t count;
+            static constexpr uint32_t kUnknown = ~0u;
+
+            uint32_t first = kUnknown; // index of its first Member
+            uint32_t count = 0;
         };
 
-        // Type indices of a function type's parameters.
-        std::span<const std::byte> ParameterTypes(uint32_t typeIdx, const TypeTable& types) noexcept
+        // Calls f(kind, payload) for the records directly inside a proc, so not for
+        // those of nested blocks and inlined functions, until it returns false.
+        template<typename F>
+        void ForEachInProc(const ProcMatch& match, F&& f)
         {
-            const TypeRecord proc = types.Get(typeIdx);
-            uint32_t list;
-            if (proc.kind == kLF_PROCEDURE && proc.payload.size() >= 12)
-                list = Load<uint32_t>(proc.payload.data() + 8);
-            else if (proc.kind == kLF_MFUNCTION && proc.payload.size() >= 24)
-                list = Load<uint32_t>(proc.payload.data() + 16);
-            else
-                return {};
-
-            const TypeRecord args = types.Get(list);
-            if (args.kind != kLF_ARGLIST || args.payload.size() < 4) return {};
-            const std::size_t count = std::min<std::size_t>(Load<uint32_t>(args.payload.data()),
-                                                            args.payload.size() / 4 - 1);
-            return args.payload.subspan(4, count * 4);
-        }
-
-        // Names a proc's parameters after its first variables, which are positional
-        // with the argument list.
-        void NameParameters(const ProcMatch& match, std::span<Member> params, StringPool& strings)
-        {
-            const std::byte* p   = match.record + 2 + Load<uint16_t>(match.record);
-            std::size_t      set = 0;
-            while (set < params.size() && match.end - p >= 4)
+            const std::byte* p = match.record + 2 + Load<uint16_t>(match.record);
+            while (match.end - p >= 4)
             {
                 const std::size_t len = Load<uint16_t>(p);
-                if (len < 2 || len + 2 > static_cast<std::size_t>(match.end - p)) break;
-                const uint16_t   kind    = Load<uint16_t>(p + 2);
-                const std::byte* payload = p + 4;
+                if (len < 2 || len + 2 > static_cast<std::size_t>(match.end - p)) return;
+                const auto                       kind = Load<uint16_t>(p + 2);
+                const std::span<const std::byte> payload(p + 4, len - 2);
                 p += len + 2;
-                if (IsScopeEnd(kind) || IsProc(kind)) break;
 
-                const std::size_t fixed = kind == kS_REGREL32 ? sizeof(RegRelSym32Payload)
-                                        : kind == kS_FRAMEREL ? sizeof(FrameRelSymPayload) : 0;
-                if (fixed == 0 || len - 2 <= fixed) continue;
-                params[set].name   = InternName(strings, payload + fixed, p);
-                params[set].offset = Load<uint32_t>(payload); // first field of both
-                ++set;
+                if (kind == kS_BLOCK32 || kind == kS_INLINESITE || kind == kS_INLINESITE2)
+                {
+                    if (payload.size() < sizeof(ScopeSymPayload)) return;
+                    const uint32_t scopeEnd = Load<ScopeSymPayload>(payload.data()).End;
+                    const uint32_t procEnd  = match.Proc().End; // the offset of match.end
+                    if (scopeEnd >= procEnd || procEnd - scopeEnd > static_cast<std::size_t>(match.end - p)) return;
+                    p = match.end - (procEnd - scopeEnd);
+                }
+                else if (!f(kind, payload)) return;
             }
         }
 
-        std::vector<ArgumentList> ResolveArguments(const std::vector<ProcMatch>& procs,
-                                                   std::size_t functionCount,
-                                                   const TypeTable& types, const TypeTable& ids,
-                                                   TypeResolver& resolver, StringPool& strings,
-                                                   std::vector<Member>& members)
+        // Names a proc's parameters after its variables, which are listed in the order
+        // of declaration: `this`, the parameters, the locals. For optimized code MSVC
+        // precedes that list with one of S_LOCAL records, where parameters that were
+        // optimized away are missing or come last. Clang only has S_LOCAL records. They
+        // are in order, but can only be assigned if there is one for every parameter.
+        void NameParameters(const ProcMatch& match, bool hasThis, std::span<Member> params, StringPool& strings)
         {
-            std::vector<ArgumentList> lists;
-            std::vector<bool>         done(functionCount);
-            for (const ProcMatch& match : procs)
+            if (params.empty()) return;
+
+            // Goes by the list of either kind and returns whether there is one.
+            auto assign = [&](bool useLocals)
             {
-                if (done[match.function]) continue; // first definition wins
-
-                // For *_ID procs the type index points into the IPI at an
-                // LF_FUNC_ID/LF_MFUNC_ID whose 2nd dword is the real TPI type.
-                uint32_t type = match.Proc().TypeIndex;
-                if (type == 0) continue;
-                if (match.Kind() == kS_GPROC32_ID || match.Kind() == kS_LPROC32_ID)
+                bool        isPresent = false;
+                std::size_t count     = 0;
+                ForEachInProc(match, [&](uint16_t kind, std::span<const std::byte> payload)
                 {
-                    const TypeRecord id = ids.Get(type);
-                    if ((id.kind != kLF_FUNC_ID && id.kind != kLF_MFUNC_ID) || id.payload.size() < 8)
-                        continue;
-                    type = Load<uint32_t>(id.payload.data() + 4);
+                    std::size_t nameAt;
+                    switch (kind)
+                    {
+                    case kS_REGREL32: nameAt = sizeof(RegRelSym32Payload); break;
+                    case kS_BPREL32:  nameAt = sizeof(BPRelSym32Payload);  break;
+                    case kS_REGISTER: nameAt = sizeof(RegisterSymPayload); break;
+                    case kS_LOCAL:    nameAt = sizeof(LocalSymPayload);    break;
+                    default:          return true;
+                    }
+                    if ((kind == kS_LOCAL) != useLocals || payload.size() <= nameAt) return true;
+                    if (useLocals && !(Load<LocalSymPayload>(payload.data()).Flags & kLocalFlag_Parameter)) return true;
+
+                    isPresent = true;
+                    const std::byte* const name = payload.data() + nameAt;
+                    if (hasThis && std::strncmp(reinterpret_cast<const char*>(name), "this", 5) == 0) return true;
+                    if (count < params.size())
+                    {
+                        params[count].name = InternName(strings, name, payload.data() + payload.size());
+                        if (kind == kS_REGREL32 || kind == kS_BPREL32)
+                            params[count].offset = Load<uint32_t>(payload.data()); // first field of both
+                    }
+                    ++count;
+                    return useLocals || count < params.size();
+                });
+                if (useLocals && count != params.size())
+                    for (Member& param : params) param.name = {};
+                return isPresent;
+            };
+            if (!assign(false)) assign(true);
+        }
+
+        // The arguments of a proc, unknown if its type is.
+        ArgumentList ReadArguments(const ProcMatch& match, const TypeTable& types, const TypeTable& ids,
+                                   TypeResolver& resolver, StringPool& strings, std::vector<Member>& members)
+        {
+            // For *_ID procs the type index points into the IPI at an
+            // LF_FUNC_ID/LF_MFUNC_ID whose 2nd dword is the real TPI type.
+            uint32_t index = match.Proc().TypeIndex;
+            if (IsIdProc(match.Kind()))
+            {
+                const TypeRecord id = ids.Get(index);
+                if ((id.kind != kLF_FUNC_ID && id.kind != kLF_MFUNC_ID) || id.payload.size() < 8) return {};
+                index = Load<uint32_t>(id.payload.data() + 4);
+            }
+
+            const TypeRecord function = types.Get(index);
+            uint32_t arguments;
+            bool     hasThis = false;
+            if (function.kind == kLF_PROCEDURE && function.payload.size() >= 12)
+                arguments = Load<uint32_t>(function.payload.data() + 8);
+            else if (function.kind == kLF_MFUNCTION && function.payload.size() >= 24)
+            {
+                arguments = Load<uint32_t>(function.payload.data() + 16);
+                hasThis   = Load<uint32_t>(function.payload.data() + 8) != 0; // its type, if not static
+            }
+            else return {};
+
+            const TypeRecord list = types.Get(arguments);
+            if (list.kind != kLF_ARGLIST || list.payload.size() < 4) return {};
+            const std::size_t count = std::min<std::size_t>(Load<uint32_t>(list.payload.data()),
+                                                            list.payload.size() / 4 - 1);
+
+            const std::size_t first = members.size();
+            uint32_t          type  = 0;
+            for (std::size_t i = 1; i <= count; ++i)
+            {
+                type = Load<uint32_t>(list.payload.data() + i * 4);
+                members.push_back({ {}, resolver.Resolve(type), 0 });
+            }
+            const bool isVariadic = count > 0 && type == 0; // and the last one is no variable
+            NameParameters(match, hasThis, std::span(members).subspan(first, count - isVariadic), strings);
+            return { static_cast<uint32_t>(first), static_cast<uint32_t>(count) };
+        }
+
+        // Hash of the identifier in a name, 0 if it has none. It leaves out scopes,
+        // template arguments and decoration, which takes little work and still tells
+        // most functions at one address apart:
+        //   ?Swap@List@@QEAAXXZ or List::Swap,  ??$Swap@H@@YAXXZ or Swap<int>
+        uint32_t HashIdentifier(std::string_view identifier) noexcept
+        {
+            return identifier.empty() ? 0
+                : static_cast<uint32_t>(HashName(identifier.data(), identifier.size()).hash);
+        }
+        uint32_t FunctionIdentifier(std::string_view name) noexcept
+        {
+            name.remove_prefix(std::min(name.find_first_not_of("?$01_@"), name.size()));
+            return HashIdentifier(name.substr(0, name.find('@')));
+        }
+        uint32_t ProcIdentifier(std::string_view name) noexcept
+        {
+            if (name.ends_with('>'))
+            {
+                std::size_t depth = 0;
+                for (std::size_t i = name.size(); i-- > 0;)
+                {
+                    if (name[i] == '>') ++depth;
+                    if (name[i] != '<' || --depth > 0) continue;
+                    name = name.substr(0, i);
+                    break;
                 }
+            }
+            name.remove_prefix(name.rfind(':') + 1); // 0 if there is none
+            name.remove_prefix(std::min(name.find_first_not_of("~_"), name.size()));
+            return HashIdentifier(name);
+        }
 
-                const std::span<const std::byte> parameters = ParameterTypes(type, types);
-                if (parameters.empty()) continue;
+        // Reduces a list to what it has in common with another: nothing if the types
+        // differ, and only the names that are the same. An unknown one becomes a copy.
+        void Intersect(ArgumentList& list, const ArgumentList& other, const std::vector<ResolvedType>& types,
+                       const StringPool& strings, std::vector<Member>& members)
+        {
+            if (list.first == ArgumentList::kUnknown)
+            {
+                list = { static_cast<uint32_t>(members.size()), other.count };
+                members.resize(members.size() + other.count);
+                std::copy_n(members.begin() + other.first, other.count, members.begin() + list.first);
+                return;
+            }
+            if (list.count != other.count) list.count = 0;
+            for (uint32_t i = 0; i < list.count; ++i)
+            {
+                Member&       member = members[list.first + i];
+                const Member& same   = members[other.first + i];
+                if (!strings.Equal(types[member.type].name, types[same.type].name)) list.count = 0;
+                if (!strings.Equal(member.name, same.name)) member.name = {};
+                if (member.offset != same.offset)           member.offset = 0;
+            }
+        }
 
-                const std::size_t first = members.size();
-                for (std::size_t i = 0; i < parameters.size(); i += 4)
-                    members.push_back({ {}, resolver.Resolve(Load<uint32_t>(parameters.data() + i)), 0 });
-                const std::span<Member> params = std::span(members).subspan(first);
-                NameParameters(match, params, strings);
+        // The arguments of every function. A proc has those of the function at its
+        // address, but the linker can fold any functions with the same code into one.
+        // Among several procs, those with the identifier of the function count, or all
+        // if there are none, and only as far as they agree.
+        std::vector<ArgumentList> ResolveArguments(const std::vector<ProcMatch>& procs,
+                                                   const FunctionsByAddress& addresses,
+                                                   const ParseResult& tables,
+                                                   const TypeTable& types, const TypeTable& ids,
+                                                   TypeResolver& resolver,
+                                                   const std::vector<ResolvedType>& resolved,
+                                                   StringPool& strings, std::vector<Member>& members)
+        {
+            std::vector<uint8_t> procsAt(tables.FunctionCount()); // counts up to 2
+            for (const ProcMatch& match : procs)
+                if (uint8_t& count = procsAt[match.function]; count < 2) ++count;
 
-                done[match.function] = true;
-                lists.push_back({ match.function, static_cast<uint32_t>(first),
-                                  static_cast<uint32_t>(params.size()) });
+            // First just for the first function at each address, whose list is that of
+            // all procs there; `named` has the lists by identifier where that matters.
+            std::vector<ArgumentList>                  lists(tables.FunctionCount());
+            std::unordered_map<uint64_t, ArgumentList> named;
+            auto key = [](uint32_t function, uint32_t identifier) { return uint64_t(function) << 32 | identifier; };
+            constexpr std::size_t kAhead = 8;
+            for (std::size_t i = 0; i < procs.size(); ++i)
+            {
+                if (i + 2 * kAhead < procs.size()) Prefetch(procs[i + 2 * kAhead].record);
+                if (i + kAhead < procs.size())     types.Prefetch(procs[i + kAhead].Proc().TypeIndex);
+
+                const ProcMatch&   match = procs[i];
+                const ArgumentList list  = ReadArguments(match, types, ids, resolver, strings, members);
+                if (list.first == ArgumentList::kUnknown) continue;
+                if (procsAt[match.function] == 1)
+                {
+                    lists[match.function] = list;
+                    continue;
+                }
+                Intersect(lists[match.function], list, resolved, strings, members);
+                if (const uint32_t identifier = ProcIdentifier(match.Name()))
+                    Intersect(named[key(match.function, identifier)], list, resolved, strings, members);
+            }
+
+            // Backwards, so that the first function at an address is the last to change.
+            for (std::size_t i = lists.size(); i-- > 0;)
+            {
+                const uint32_t first = addresses.First(i);
+                lists[i] = lists[first];
+                if (procsAt[first] < 2) continue;
+                const auto own = named.find(key(first, FunctionIdentifier(tables.FunctionName(i))));
+                if (own != named.end()) lists[i] = own->second;
             }
             return lists;
         }
@@ -1128,30 +1279,30 @@ namespace MemPDB::detail
 
         // ---- final tables -----------------------------------------------------------
 
+        // `lists` has one entry per function, or none at all.
         void BuildArgumentTable(const std::vector<ArgumentList>& lists, const std::vector<Member>& members,
                                 const std::vector<ResolvedType>& types, ParseResult& out)
         {
-            if (lists.empty()) return;
+            std::size_t total = 0;
+            for (const ArgumentList& list : lists) total += list.count;
+            if (total == 0) return;
             const char* const strings = out.memberStrings.data.get();
 
-            out.firstArgument.assign(out.FunctionCount() + 1, 0);
-            for (const ArgumentList& list : lists) out.firstArgument[list.function + 1] = list.count;
-            uint32_t total = 0;
-            for (uint32_t& first : out.firstArgument) first = total += first;
-
-            out.arguments.resize(total);
+            out.firstArgument.reserve(lists.size() + 1);
+            out.arguments.reserve(total);
             for (const ArgumentList& list : lists)
             {
-                Argument* arg = out.arguments.data() + out.firstArgument[list.function];
-                for (uint32_t i = 0; i < list.count; ++i, ++arg)
+                out.firstArgument.push_back(static_cast<uint32_t>(out.arguments.size()));
+                for (uint32_t i = 0; i < list.count; ++i)
                 {
-                    const Member&   member = members[list.firstMember + i];
-                    const StringRef type   = types[member.type].name;
-                    arg->Name     = { strings + member.name.offset, member.name.length };
-                    arg->TypeName = { strings + type.offset, type.length };
-                    arg->Offset   = member.offset;
+                    const Member&       member = members[list.first + i];
+                    const ResolvedType& type   = types[member.type];
+                    out.arguments.push_back({ { strings + member.name.offset, member.name.length },
+                                              { strings + type.name.offset, type.name.length },
+                                              type.size, member.offset });
                 }
             }
+            out.firstArgument.push_back(static_cast<uint32_t>(out.arguments.size()));
         }
 
         // `defs` is sorted by name.
@@ -1239,43 +1390,39 @@ namespace MemPDB::detail
         const bool wantModules = opts.ResolveFunctions && (opts.ResolveSizes || opts.ResolveArguments);
 
         // ---- Phase 2: Public symbols -> function + global tables ----
-        std::optional<FunctionIndex> functionIndex;
         if (opts.ResolveFunctions || opts.ResolveGlobals)
         {
             PublicSymbols symbols = ScanPublics(msf, dbi, sections, opts, info.symbolCount);
             lap(info.msPublicSymbols);
             SortByName(symbols.keys);
             lap(info.msSort);
-            if (wantModules) functionIndex.emplace(result, symbols.functionCount);
-            BuildSymbolTables(symbols, sections, opts.GlobalKindMask, result,
-                              wantModules ? &*functionIndex : nullptr);
+            BuildSymbolTables(symbols, sections, opts.GlobalKindMask, result);
             lap(info.msIntern);
         }
 
         // ---- Phase 3: Module streams -> sizes, and the procs to take arguments from ----
-        std::vector<ProcMatch> procs;
+        std::optional<FunctionsByAddress> addresses;
+        ProcMatches                       matches;
         if (wantModules)
         {
-            procs = MatchProcs(msf, dbi, *functionIndex, opts.Parallel, info);
-            functionIndex.reset();
-            if (opts.ResolveSizes)
+            addresses.emplace(result);
+            matches = MatchProcs(msf, dbi, sections, *addresses, opts.Parallel, info);
+            if (opts.ResolveSizes && !matches.procs.empty())
             {
-                for (const ProcMatch& match : procs)
-                {
-                    const uint32_t size = match.Proc().ProcLen;
-                    if (size == 0) continue;
-                    if (result.functionSizes.empty()) result.functionSizes.resize(result.FunctionCount());
-                    result.functionSizes[match.function] = size;
-                }
+                result.functionSizes.resize(result.FunctionCount());
+                for (const ProcMatch& match : matches.procs)
+                    if (match.size) result.functionSizes[match.function] = match.size;
+                for (std::size_t i = 0; i < result.FunctionCount(); ++i)
+                    result.functionSizes[i] = result.functionSizes[addresses->First(i)];
             }
             lap(info.msModuleStreams);
         }
 
         // ---- Phase 4: Types -> arguments and struct layouts ----
-        // Stripped PDBs have procs without a type, in which case there are no
-        // arguments to find and the type streams need not be read for them.
-        const bool wantArguments = opts.ResolveArguments &&
-            std::any_of(procs.begin(), procs.end(), [](const ProcMatch& m) { return m.Proc().TypeIndex != 0; });
+        // Without a typed proc there are no arguments to find, and the type streams
+        // need not be read for them.
+        const bool wantArguments = opts.ResolveArguments && matches.typed;
+        if (!wantArguments) addresses.reset();
         if (wantArguments || opts.ResolveStructs)
         {
             std::vector<StructDef>    structs;
@@ -1284,10 +1431,10 @@ namespace MemPDB::detail
             std::vector<ResolvedType> memberTypes;
             {
                 const TypeTable types = IndexTypes(msf, kTPIStream, opts.ResolveStructs ? &structs : nullptr);
-                // IPI (stream 4) shares the TPI framing; modern MSVC proc records are
-                // S_GPROC32_ID whose "type index" points at an LF_FUNC_ID in the IPI
-                // that in turn names the real LF_PROCEDURE in the TPI.
-                const TypeTable ids = wantArguments ? IndexTypes(msf, kIPIStream, nullptr) : TypeTable{};
+                // The IPI has the same framing. MSVC writes procs that refer to it, but
+                // the linker normally turns those into ones that refer to the TPI.
+                const TypeTable ids = wantArguments && matches.usesIds
+                    ? IndexTypes(msf, kIPIStream, nullptr) : TypeTable{};
                 info.typeCount = types.records.size();
                 lap(info.msTPI);
 
@@ -1301,8 +1448,9 @@ namespace MemPDB::detail
                 TypeResolver resolver(types, strings, memberTypes);
                 if (wantArguments)
                 {
-                    arguments = ResolveArguments(procs, result.FunctionCount(), types, ids,
-                                                 resolver, strings, members);
+                    arguments = ResolveArguments(matches.procs, *addresses, result, types, ids,
+                                                 resolver, memberTypes, strings, members);
+                    addresses.reset();
                     lap(info.msModuleStreams);
                 }
                 DecodeStructs(structs, types, resolver, strings, members);
